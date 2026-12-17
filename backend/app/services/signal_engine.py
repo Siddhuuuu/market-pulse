@@ -173,12 +173,24 @@ class SignalEngine:
             "week_52_hl": "Near 52-Week High/Low",
         }
 
+        from zoneinfo import ZoneInfo
+
         is_composite = len(signals) > 1
         header_emoji = "🟣" if is_composite else ("📉" if "oversold" in str(signals) else "📈")
 
+        ts_label = timestamp[:16].replace("T", " ") + " IST"
+        if timestamp:
+            try:
+                dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                ts_label = dt.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")
+            except Exception:
+                pass
+
         lines = [
             f"{header_emoji} *{symbol}* — {'Composite Signal' if is_composite else 'Signal Alert'}",
-            f"Price: *${price:.2f}*",
+            f"Price: *₹{price:,.2f}*",
         ]
 
         for sig in signals:
@@ -186,7 +198,7 @@ class SignalEngine:
             n = signal_names.get(sig, sig)
             lines.append(f"{e} {n}")
 
-        lines.append(f"\n_via {source} · {timestamp[:16].replace('T', ' ')} UTC_")
+        lines.append(f"\n_via {source} · {ts_label}_")
 
         return "\n".join(lines)
 

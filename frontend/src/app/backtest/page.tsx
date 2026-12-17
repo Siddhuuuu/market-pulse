@@ -1,364 +1,752 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { backtestApi } from "@/lib/api";
-import { useUIStore } from "@/store";
-import { BacktestResult, EquityPoint } from "@/types";
-import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from "recharts";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  CartesianGrid,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { History, Lock, Play, Search } from "lucide-react";
+import { backtestApi, createSSE, tickersApi } from "@/lib/api";
+import { formatINR, formatIST, formatPct, getThemeChartColors } from "@/lib/format";
+import { useAuthStore, usePreferencesStore } from "@/store";
+import { BacktestHistoryItem, BacktestResult, TickerSearchItem } from "@/types/market";
 import { clsx } from "clsx";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+function toIsoDate(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
 
-export default function BacktestPage() {
-  const { addToast } = useUIStore();
-  const [symbol, setSymbol] = useState("AAPL");
+function getPresetDates(months: number): { start: string; end: string } {
+  const end = new Date();
+  const start = new Date(end);
+  start.setMonth(start.getMonth() - months);
+  return { start: toIsoDate(start), end: toIsoDate(end) };
+}
+
+function BacktestContent() {
+  const queryClient = useQueryClient();
+  const searchParams = useSearchParams();
+  const initialSymbol = (searchParams.get("symbol") || "RELIANCE").toUpperCase();
+
+  const { accessToken } = useAuthStore();
+  const isSignedIn = Boolean(accessToken);
+  const theme = usePreferencesStore((s) => s.theme);
+  const palette = usePreferencesStore((s) => s.palette);
+  const chartColors = getThemeChartColors(theme, palette);
+
+  const defaults = useMemo(() => getPresetDates(12), []);
+  const [symbol, setSymbol] = useState(initialSymbol);
+  const [symbolInput, setSymbolInput] = useState(initialSymbol);
+  const [showDropdown, setShowDropdown] = useState(false);
+  const [searchResults, setSearchResults] = useState<TickerSearchItem[]>([]);
+
   const [strategy, setStrategy] = useState("rsi_mean_reversion");
-  const [startDate, setStartDate] = useState("2022-01-01");
-  const [endDate, setEndDate] = useState("2024-01-01");
-  const [progress, setProgress] = useState(0);
-  const [progressMsg, setProgressMsg] = useState("");
-  const [jobId, setJobId] = useState<string | null>(null);
+  const [startDate, setStartDate] = useState(defaults.start);
+  const [endDate, setEndDate] = useState(defaults.end);
+  const [activePreset, setActivePreset] = useState<"6M" | "1Y" | "2Y" | null>("1Y");
+
+  const [guestPrompt, setGuestPrompt] = useState(false);
+  const [runningJobId, setRunningJobId] = useState<string | null>(null);
+  const [progress, setProgress] = useState<{ pct: number; message: string } | null>(null);
+  const [runError, setRunError] = useState<string | null>(null);
   const [result, setResult] = useState<BacktestResult | null>(null);
-  const [running, setRunning] = useState(false);
-  const esRef = useRef<EventSource | null>(null);
+
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const sseRef = useRef<EventSource | null>(null);
+
+  useEffect(() => {
+    const paramSym = searchParams.get("symbol")?.trim().toUpperCase();
+    if (paramSym) {
+      setSymbol(paramSym);
+      setSymbolInput(paramSym);
+    }
+  }, [searchParams]);
 
   const { data: strategies = [] } = useQuery({
-    queryKey: ["strategies"],
-    queryFn: () => backtestApi.getStrategies().then((r) => r.data.strategies),
+    queryKey: ["backtest-strategies"],
+    queryFn: backtestApi.strategies,
+    staleTime: 300_000,
   });
-
-  const runMutation = useMutation({
-    mutationFn: () =>
-      backtestApi.run({ symbol: symbol.toUpperCase(), strategy, start_date: startDate, end_date: endDate }),
-    onSuccess: ({ data }) => {
-      setJobId(data.job_id);
-      setProgress(0);
-      setProgressMsg("Queued…");
-      setRunning(true);
-      setResult(null);
-    },
-    onError: (err: any) => {
-      addToast({ message: err?.response?.data?.detail || "Failed to start backtest", type: "error" });
-    },
-  });
-
-  // SSE progress stream
-  useEffect(() => {
-    if (!jobId || !running) return;
-
-    const token = typeof window !== "undefined" ? localStorage.getItem("access_token") : null;
-    const es = new EventSource(`${API_URL}/stream/backtest/${jobId}`);
-    esRef.current = es;
-
-    es.addEventListener("progress", (e) => {
-      const data = JSON.parse(e.data);
-      setProgress(data.pct);
-      setProgressMsg(data.message);
-
-      if (data.pct >= 100) {
-        es.close();
-        setRunning(false);
-        // Fetch final result
-        backtestApi.getResult(jobId).then(({ data: job }) => {
-          if (job.result) setResult(job.result);
-        });
-      }
-      if (data.error) {
-        es.close();
-        setRunning(false);
-        addToast({ message: data.message || "Backtest failed", type: "error" });
-      }
-    });
-
-    es.onerror = () => { es.close(); setRunning(false); };
-    return () => { es.close(); esRef.current = null; };
-  }, [jobId]);
 
   const { data: history = [] } = useQuery({
     queryKey: ["backtest-history"],
-    queryFn: () => backtestApi.getHistory().then((r) => r.data),
+    queryFn: backtestApi.history,
+    enabled: isSignedIn,
   });
 
-  // Merge equity + SPY curves for Recharts
-  const chartData = result
-    ? result.equity_curve.map((p: EquityPoint, i: number) => ({
-        date: p.date,
-        strategy: p.value,
-        spy: result.spy_curve[Math.floor(i * result.spy_curve.length / result.equity_curve.length)]?.value,
-      }))
-    : [];
+  useEffect(() => {
+    const q = symbolInput.trim();
+    if (!showDropdown || !q) {
+      setSearchResults([]);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      try {
+        const res = await tickersApi.search(q, 8);
+        setSearchResults(res);
+      } catch {
+        setSearchResults([]);
+      }
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [symbolInput, showDropdown]);
+
+  // Cleanup SSE and poll timers on unmount
+  useEffect(() => {
+    return () => {
+      if (pollRef.current) clearInterval(pollRef.current);
+      if (sseRef.current) sseRef.current.close();
+    };
+  }, []);
+
+  const stopTrackers = () => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+    if (sseRef.current) {
+      sseRef.current.close();
+      sseRef.current = null;
+    }
+  };
+
+  const trackJob = (jobId: string) => {
+    stopTrackers();
+    setRunningJobId(jobId);
+    setProgress({ pct: 10, message: "Queued backtest job..." });
+
+    if (accessToken) {
+      const es = createSSE(`/stream/backtest/${encodeURIComponent(jobId)}`, accessToken);
+      sseRef.current = es;
+      es.addEventListener("progress", (evt: MessageEvent) => {
+        try {
+          const data = JSON.parse(evt.data);
+          setProgress({
+            pct: Number(data.pct ?? 0),
+            message: String(data.message || "Running..."),
+          });
+        } catch {
+          // ignore
+        }
+      });
+    }
+
+    const checkOnce = async () => {
+      try {
+        const job = await backtestApi.getResult(jobId);
+        if (job.status === "done" || job.status === "completed") {
+          stopTrackers();
+          setRunningJobId(null);
+          setProgress(null);
+          if (job.result?.error) {
+            setRunError(job.result.error);
+          } else if (job.result) {
+            setResult(job.result);
+          }
+          queryClient.invalidateQueries({ queryKey: ["backtest-history"] });
+        } else if (job.status === "failed") {
+          stopTrackers();
+          setRunningJobId(null);
+          setProgress(null);
+          setRunError(job.result?.error || "Backtest job failed.");
+          queryClient.invalidateQueries({ queryKey: ["backtest-history"] });
+        }
+      } catch {
+        // Keep polling transiently
+      }
+    };
+
+    checkOnce();
+    pollRef.current = setInterval(checkOnce, 900);
+  };
+
+  const handleRun = async () => {
+    if (!isSignedIn) {
+      setGuestPrompt(true);
+      return;
+    }
+    setGuestPrompt(false);
+    setRunError(null);
+
+    try {
+      const res = await backtestApi.run({
+        symbol: symbol.trim().toUpperCase(),
+        strategy,
+        start_date: startDate,
+        end_date: endDate,
+      });
+      trackJob(res.job_id);
+    } catch (err: any) {
+      setRunError(err?.response?.data?.detail || "Could not start backtest.");
+    }
+  };
+
+  const loadHistoryJob = async (item: BacktestHistoryItem) => {
+    setRunError(null);
+    if (item.status === "queued" || item.status === "running") {
+      trackJob(item.id);
+      return;
+    }
+    try {
+      const job = await backtestApi.getResult(item.id);
+      if (job.result?.error) {
+        setRunError(job.result.error);
+      } else if (job.result) {
+        setResult(job.result);
+      }
+    } catch {
+      setRunError("Failed to load backtest result.");
+    }
+  };
+
+  const chartData = useMemo(() => {
+    if (!result?.equity_curve?.length) return [];
+    const bench = result.benchmark_curve || result.spy_curve || [];
+    const benchMap = new Map<string, number>();
+    for (const pt of bench) {
+      benchMap.set(pt.date, pt.value);
+    }
+    return result.equity_curve.map((pt) => ({
+      date: pt.date,
+      strategy: pt.value,
+      benchmark: benchMap.get(pt.date) ?? null,
+    }));
+  }, [result]);
+
+  const selectedStrategyObj = strategies.find((s) => s.id === strategy);
+  const benchmarkRet = result ? (result.benchmark_return_pct ?? result.spy_return_pct ?? 0) : 0;
+  const benchmarkLabel = result?.benchmark_symbol || "NIFTY50";
+  const nextLoginHref = `/auth/login?next=${encodeURIComponent(`/backtest?symbol=${symbol}`)}`;
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <h1 className="text-xl font-bold">Backtest</h1>
-        <span className="text-xs text-text-muted">Runs on stored data — zero API calls during backtest</span>
+    <div className="space-y-4">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-2">
+        <div>
+          <div className="text-[11px] font-mono uppercase tracking-wider text-muted">
+            Quantitative Lab
+          </div>
+          <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-ink">
+            Strategy Backtester
+          </h1>
+          <p className="text-xs text-muted mt-0.5">
+            O(n) vectorized backtests against daily NSE OHLCV history benchmarked vs{" "}
+            <span className="font-mono text-ink">NIFTY 50</span>.
+          </p>
+        </div>
       </div>
 
-      {/* Config form */}
-      <div className="card">
-        <div className="flex flex-wrap items-end gap-4">
-          <div>
-            <label className="text-2xs text-text-muted block mb-1.5">Ticker</label>
-            <input
-              value={symbol}
-              onChange={(e) => setSymbol(e.target.value.toUpperCase())}
-              className="bg-surface-high border border-border rounded px-3 py-2 text-sm price text-text-primary outline-none focus:border-accent-blue w-24"
-            />
+      {/* Config Bar */}
+      <div className="panel p-3.5 sm:p-4 space-y-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+          {/* Symbol picker */}
+          <div className="lg:col-span-3 relative">
+            <label className="text-[11px] font-medium text-muted block mb-1">Ticker</label>
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-border bg-bg focus-within:border-accent">
+              <Search className="w-3.5 h-3.5 text-muted shrink-0" />
+              <input
+                type="text"
+                value={symbolInput}
+                onFocus={() => setShowDropdown(true)}
+                onChange={(e) => {
+                  const val = e.target.value.toUpperCase();
+                  setSymbolInput(val);
+                  setSymbol(val);
+                  setShowDropdown(true);
+                }}
+                placeholder="RELIANCE"
+                className="w-full bg-transparent font-mono text-xs text-ink outline-none"
+              />
+            </div>
+
+            {showDropdown && searchResults.length > 0 && (
+              <div className="absolute left-0 right-0 top-full mt-1 z-30 panel shadow-lg max-h-56 overflow-y-auto divide-y divide-border">
+                {searchResults.map((item) => (
+                  <button
+                    key={item.symbol}
+                    type="button"
+                    onClick={() => {
+                      setSymbol(item.symbol);
+                      setSymbolInput(item.symbol);
+                      setShowDropdown(false);
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-surface-2 flex items-center justify-between gap-2"
+                  >
+                    <span className="font-mono text-xs font-semibold text-ink">{item.symbol}</span>
+                    <span className="text-[11px] text-muted truncate">{item.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-          <div>
-            <label className="text-2xs text-text-muted block mb-1.5">Strategy</label>
+
+          {/* Strategy */}
+          <div className="lg:col-span-3">
+            <label className="text-[11px] font-medium text-muted block mb-1">Strategy</label>
             <select
               value={strategy}
               onChange={(e) => setStrategy(e.target.value)}
-              className="bg-surface-high border border-border rounded px-3 py-2 text-sm text-text-primary outline-none focus:border-accent-blue"
+              className="w-full px-2.5 py-1.5 rounded border border-border bg-bg text-xs text-ink outline-none focus:border-accent"
             >
-              {strategies.map((s: any) => (
-                <option key={s.id} value={s.id}>{s.name}</option>
-              ))}
+              {strategies.length > 0 ? (
+                strategies.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))
+              ) : (
+                <option value="rsi_mean_reversion">RSI Mean Reversion</option>
+              )}
             </select>
           </div>
-          <div>
-            <label className="text-2xs text-text-muted block mb-1.5">From</label>
-            <input
-              type="date"
-              value={startDate}
-              onChange={(e) => setStartDate(e.target.value)}
-              className="bg-surface-high border border-border rounded px-3 py-2 text-sm text-text-primary outline-none focus:border-accent-blue"
-            />
-          </div>
-          <div>
-            <label className="text-2xs text-text-muted block mb-1.5">To</label>
-            <input
-              type="date"
-              value={endDate}
-              onChange={(e) => setEndDate(e.target.value)}
-              className="bg-surface-high border border-border rounded px-3 py-2 text-sm text-text-primary outline-none focus:border-accent-blue"
-            />
-          </div>
-          <button
-            onClick={() => runMutation.mutate()}
-            disabled={running || runMutation.isPending}
-            className="px-5 py-2 bg-accent-blue text-white text-sm rounded hover:bg-accent-blue/90 transition-colors disabled:opacity-50 flex items-center gap-2"
-          >
-            {running ? (
-              <>
-                <div className="w-3 h-3 border border-white border-t-transparent rounded-full animate-spin" />
-                Running…
-              </>
-            ) : (
-              "Run Backtest →"
-            )}
-          </button>
-        </div>
 
-        {/* Progress bar */}
-        {(running || progress > 0) && (
-          <div className="mt-4 space-y-1.5">
-            <div className="h-1.5 bg-surface-high rounded-full overflow-hidden">
-              <div
-                className="h-full bg-accent-blue rounded-full transition-all duration-500"
-                style={{ width: `${progress}%` }}
+          {/* Date Range + Quick Presets */}
+          <div className="lg:col-span-4 grid grid-cols-2 gap-2">
+            <div>
+              <label className="text-[11px] font-medium text-muted block mb-1">Start Date</label>
+              <input
+                type="date"
+                value={startDate}
+                onChange={(e) => {
+                  setStartDate(e.target.value);
+                  setActivePreset(null);
+                }}
+                className="w-full px-2 py-1.5 rounded border border-border bg-bg font-mono text-xs text-ink outline-none focus:border-accent"
               />
             </div>
-            <p className="text-xs text-text-muted">{progressMsg}</p>
+            <div>
+              <label className="text-[11px] font-medium text-muted block mb-1">End Date</label>
+              <input
+                type="date"
+                value={endDate}
+                onChange={(e) => {
+                  setEndDate(e.target.value);
+                  setActivePreset(null);
+                }}
+                className="w-full px-2 py-1.5 rounded border border-border bg-bg font-mono text-xs text-ink outline-none focus:border-accent"
+              />
+            </div>
           </div>
-        )}
+
+          {/* Run button */}
+          <div className="lg:col-span-2 flex items-center gap-2">
+            <button
+              type="button"
+              disabled={Boolean(runningJobId)}
+              onClick={handleRun}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded text-xs font-medium text-white disabled:opacity-60"
+              style={{ backgroundColor: "var(--accent)" }}
+            >
+              <Play className="w-3.5 h-3.5" />
+              {runningJobId ? "Running..." : "Run Backtest"}
+            </button>
+          </div>
+        </div>
+
+        {/* Presets & Strategy description */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-border">
+          <div className="text-[11px] text-muted">
+            {selectedStrategyObj ? (
+              <>
+                <span className="font-medium text-ink">{selectedStrategyObj.name}:</span>{" "}
+                {selectedStrategyObj.description}
+              </>
+            ) : (
+              "Select a quantitative rule set and timeframe."
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="text-[11px] text-muted">Range:</span>
+            {([
+              { label: "6M", months: 6 },
+              { label: "1Y", months: 12 },
+              { label: "2Y", months: 24 },
+            ] as const).map((p) => (
+              <button
+                key={p.label}
+                type="button"
+                onClick={() => {
+                  const range = getPresetDates(p.months);
+                  setStartDate(range.start);
+                  setEndDate(range.end);
+                  setActivePreset(p.label);
+                }}
+                className={clsx(
+                  "px-2 py-0.5 rounded border text-[11px] font-mono transition-colors",
+                  activePreset === p.label
+                    ? "border-accent bg-accent-soft text-accent font-semibold"
+                    : "border-border text-muted hover:text-ink"
+                )}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
 
-      {/* Results */}
+      {/* Guest prompt when clicking Run */}
+      {guestPrompt && !isSignedIn && (
+        <div className="panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-surface-2/60">
+          <div className="space-y-0.5">
+            <div className="text-xs font-semibold text-ink">
+              Sign in free to run Nifty 50 backtests
+            </div>
+            <div className="text-[11px] text-muted">
+              Free accounts store unlimited strategy runs and equity curve comparisons.
+            </div>
+          </div>
+          <Link
+            href={nextLoginHref}
+            className="inline-flex items-center gap-1.5 self-start sm:self-auto px-3.5 py-1.5 rounded text-xs font-medium text-white shrink-0"
+            style={{ backgroundColor: "var(--accent)" }}
+          >
+            <Lock className="w-3.5 h-3.5" /> Sign in free →
+          </Link>
+        </div>
+      )}
+
+      {/* Progress Bar */}
+      {progress && (
+        <div className="panel p-3.5 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-ink font-medium">{progress.message}</span>
+            <span className="num text-muted">{progress.pct}%</span>
+          </div>
+          <div className="h-1.5 rounded-full bg-surface-2 overflow-hidden">
+            <div
+              className="h-full transition-all duration-300"
+              style={{
+                width: `${Math.max(8, Math.min(100, progress.pct))}%`,
+                backgroundColor: "var(--accent)",
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {runError && (
+        <div
+          className="px-3.5 py-2.5 rounded border text-xs font-medium"
+          style={{ borderColor: "var(--loss)", color: "var(--loss)", backgroundColor: "var(--loss-soft)" }}
+        >
+          {runError}
+        </div>
+      )}
+
+      {/* Public Strategies Reference when no result loaded yet */}
+      {!result && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          {strategies.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => setStrategy(s.id)}
+              className={clsx(
+                "panel p-3.5 text-left transition-colors hover:border-border-strong",
+                strategy === s.id && "border-accent bg-accent-soft/40"
+              )}
+            >
+              <div className="text-xs font-semibold text-ink">{s.name}</div>
+              <div className="text-[11px] text-muted mt-1">{s.description}</div>
+              <div className="mt-2 font-mono text-[10px] text-accent">
+                {strategy === s.id ? "Selected" : "Click to select →"}
+              </div>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Results Dashboard */}
       {result && (
-        <div className="space-y-6 animate-slide-in">
-          {/* Stat cards */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <StatCard
+        <div className="space-y-4">
+          {/* 6-Metric KPI Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            <KpiCard
               label="Total Return"
-              value={`${result.total_return_pct >= 0 ? "+" : ""}${result.total_return_pct.toFixed(1)}%`}
-              color={result.total_return_pct >= 0 ? "text-accent-green" : "text-accent-red"}
-              sub={`SPY: ${result.spy_return_pct >= 0 ? "+" : ""}${result.spy_return_pct.toFixed(1)}%`}
+              value={formatPct(result.total_return_pct)}
+              tone={result.total_return_pct >= 0 ? "gain" : "loss"}
             />
-            <StatCard
-              label="Max Drawdown"
-              value={`${result.max_drawdown_pct.toFixed(1)}%`}
-              color="text-accent-red"
+            <KpiCard
+              label={`${benchmarkLabel} Return`}
+              value={formatPct(benchmarkRet)}
+              tone={benchmarkRet >= 0 ? "gain" : "loss"}
             />
-            <StatCard
+            <KpiCard
+              label={`Alpha vs ${benchmarkLabel}`}
+              value={formatPct(result.alpha)}
+              tone={result.alpha >= 0 ? "gain" : "loss"}
+            />
+            <KpiCard
               label="Sharpe Ratio"
               value={result.sharpe_ratio.toFixed(2)}
-              color={result.sharpe_ratio > 1 ? "text-accent-green" : "text-text-primary"}
+              tone={result.sharpe_ratio >= 1 ? "gain" : "neutral"}
             />
-            <StatCard
+            <KpiCard
+              label="Max Drawdown"
+              value={formatPct(result.max_drawdown_pct)}
+              tone="loss"
+            />
+            <KpiCard
               label="Win Rate"
-              value={`${result.win_rate.toFixed(0)}%`}
-              sub={`${result.total_trades} trades`}
+              value={`${result.win_rate.toFixed(1)}%`}
+              subtitle={`${result.total_trades} trades`}
+              tone={result.win_rate >= 50 ? "gain" : "neutral"}
             />
           </div>
 
-          <div className="card p-0 border border-border rounded overflow-hidden">
-            <div className="px-5 py-4 border-b border-border flex items-center justify-between">
-              <h3 className="text-sm font-semibold">Equity Curve</h3>
-              <div className="flex items-center gap-4 text-2xs text-text-muted">
-                <span className="flex items-center gap-1.5">
-                  <span className="w-4 h-0.5 bg-accent-blue inline-block" /> Strategy
+          {/* Equity Curve */}
+          <div className="panel p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-ink">
+                  Equity Curve —{" "}
+                  <span className="font-mono">{result.symbol}</span> ({result.start_date} to {result.end_date})
+                </h2>
+                <p className="text-[11px] text-muted">Initial capital ₹10,000 compared against {benchmarkLabel}</p>
+              </div>
+              <div className="flex items-center gap-4 text-[11px] font-mono">
+                <span className="inline-flex items-center gap-1.5 text-ink">
+                  <span className="w-2.5 h-0.5 inline-block" style={{ backgroundColor: chartColors.accent }} />
+                  Strategy ({formatPct(result.total_return_pct)})
                 </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="w-4 h-0.5 bg-text-muted inline-block border-dashed border-b border-text-muted" /> SPY
+                <span className="inline-flex items-center gap-1.5 text-muted">
+                  <span className="w-2.5 h-0.5 inline-block bg-amber-500" />
+                  {benchmarkLabel} ({formatPct(benchmarkRet)})
                 </span>
-                {result.alpha > 0 ? (
-                  <span className="text-accent-green">Alpha: +{result.alpha.toFixed(1)}%</span>
-                ) : (
-                  <span className="text-accent-red">Alpha: {result.alpha.toFixed(1)}%</span>
-                )}
               </div>
             </div>
-            <div className="p-4">
-              <ResponsiveContainer width="100%" height={300}>
-                <LineChart data={chartData}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#2A2A3A" />
+
+            <div className="h-72 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={chartData} margin={{ top: 8, right: 12, left: 4, bottom: 0 }}>
+                  <CartesianGrid stroke={chartColors.grid} strokeDasharray="3 3" vertical={false} />
                   <XAxis
                     dataKey="date"
-                    tick={{ fill: "#8888AA", fontSize: 11 }}
-                    tickFormatter={(d) => d?.slice(0, 7)}
+                    tick={{ fill: chartColors.text, fontSize: 11 }}
+                    tickLine={false}
+                    axisLine={{ stroke: chartColors.border }}
+                    minTickGap={32}
                   />
                   <YAxis
-                    tick={{ fill: "#8888AA", fontSize: 11 }}
-                    tickFormatter={(v) => `$${(v / 1000).toFixed(0)}k`}
+                    tick={{ fill: chartColors.text, fontSize: 11 }}
+                    tickLine={false}
+                    axisLine={false}
+                    tickFormatter={(v) => `₹${Math.round(Number(v)).toLocaleString("en-IN")}`}
+                    width={64}
                   />
                   <Tooltip
                     contentStyle={{
-                      background: "#111118",
-                      border: "1px solid #2A2A3A",
-                      borderRadius: "8px",
+                      backgroundColor: chartColors.bg,
+                      borderColor: chartColors.border,
+                      borderRadius: "6px",
                       fontSize: "12px",
                     }}
-                    formatter={(v: number) => [`$${v.toFixed(2)}`]}
+                    formatter={(val: any, name: string) => [
+                      formatINR(Number(val)),
+                      name === "strategy" ? `${result.symbol} Strategy` : benchmarkLabel,
+                    ]}
                   />
                   <Line
                     type="monotone"
                     dataKey="strategy"
-                    stroke="#3B82F6"
+                    stroke={chartColors.accent}
                     strokeWidth={2}
                     dot={false}
-                    name="Strategy"
                   />
                   <Line
                     type="monotone"
-                    dataKey="spy"
-                    stroke="#55557A"
-                    strokeWidth={1.5}
-                    strokeDasharray="6 3"
+                    dataKey="benchmark"
+                    stroke="#d97706"
+                    strokeWidth={1.6}
+                    strokeDasharray="4 4"
                     dot={false}
-                    name="SPY"
                   />
                 </LineChart>
               </ResponsiveContainer>
             </div>
           </div>
 
-          {/* Trades log */}
-          {result.trades.length > 0 && (
-            <div className="card p-0 overflow-hidden">
-              <div className="px-5 py-4 border-b border-border">
-                <h3 className="text-sm font-semibold">Trades</h3>
+          {/* Trade Log */}
+          <div className="panel overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-border flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold uppercase tracking-wider text-muted">
+                Trade Log ({result.trades.length})
               </div>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono">
+                {result.best_trade && (
+                  <span style={{ color: "var(--gain)" }}>
+                    Best {formatPct(result.best_trade.pnl_pct)}
+                  </span>
+                )}
+                {result.worst_trade && (
+                  <span style={{ color: "var(--loss)" }}>
+                    Worst {formatPct(result.worst_trade.pnl_pct)}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {result.trades.length === 0 ? (
+              <div className="p-6 text-center text-xs text-muted">
+                No completed round-trip trades triggered during this window.
+              </div>
+            ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-xs">
+                <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-border">
-                      {["Entry Date", "Entry Price", "Exit Date", "Exit Price", "P&L %"].map((h) => (
-                        <th key={h} className="px-4 py-2.5 text-left text-text-muted font-medium">
-                          {h}
-                        </th>
-                      ))}
+                    <tr className="border-b border-border bg-surface-2/60 text-[11px] font-mono uppercase tracking-wider text-muted">
+                      <th className="px-3 py-2 font-medium">Entry Date</th>
+                      <th className="px-3 py-2 font-medium">Exit Date</th>
+                      <th className="px-3 py-2 font-medium text-right">Entry Price</th>
+                      <th className="px-3 py-2 font-medium text-right">Exit Price</th>
+                      <th className="px-3 py-2 font-medium text-right">Return %</th>
+                      <th className="px-3 py-2 font-medium text-right">Hold Days</th>
                     </tr>
                   </thead>
-                  <tbody>
-                    {result.trades.slice(0, 20).map((trade, i) => (
-                      <tr
-                        key={i}
-                        className={clsx(
-                          "border-b border-border last:border-0",
-                          result.best_trade?.entry_date === trade.entry_date && "bg-accent-green/5",
-                          result.worst_trade?.entry_date === trade.entry_date && "bg-accent-red/5"
-                        )}
-                      >
-                        <td className="px-4 py-2.5 price">{trade.entry_date}</td>
-                        <td className="px-4 py-2.5 price">${trade.entry_price.toFixed(2)}</td>
-                        <td className="px-4 py-2.5 price">{trade.exit_date ?? "Open"}</td>
-                        <td className="px-4 py-2.5 price">
-                          {trade.exit_price ? `$${trade.exit_price.toFixed(2)}` : "—"}
-                        </td>
-                        <td className={clsx("px-4 py-2.5 price font-medium",
-                          trade.pnl_pct >= 0 ? "text-accent-green" : "text-accent-red"
-                        )}>
-                          {trade.pnl_pct >= 0 ? "+" : ""}{trade.pnl_pct.toFixed(2)}%
-                        </td>
-                      </tr>
-                    ))}
+                  <tbody className="divide-y divide-border">
+                    {result.trades.map((tr, idx) => {
+                      const holdDays =
+                        tr.exit_date && tr.entry_date
+                          ? Math.max(
+                              1,
+                              Math.round(
+                                (new Date(tr.exit_date).getTime() -
+                                  new Date(tr.entry_date).getTime()) /
+                                  86_400_000
+                              )
+                            )
+                          : null;
+                      return (
+                        <tr key={`${tr.entry_date}-${idx}`} className="hover:bg-surface-2/40">
+                          <td className="px-3 py-2 num text-ink whitespace-nowrap">{tr.entry_date}</td>
+                          <td className="px-3 py-2 num text-muted whitespace-nowrap">
+                            {tr.exit_date || "Open"}
+                          </td>
+                          <td className="px-3 py-2 num text-right text-ink whitespace-nowrap">
+                            {formatINR(tr.entry_price)}
+                          </td>
+                          <td className="px-3 py-2 num text-right text-ink whitespace-nowrap">
+                            {formatINR(tr.exit_price)}
+                          </td>
+                          <td
+                            className="px-3 py-2 num text-right font-medium whitespace-nowrap"
+                            style={{ color: tr.pnl_pct >= 0 ? "var(--gain)" : "var(--loss)" }}
+                          >
+                            {formatPct(tr.pnl_pct)}
+                          </td>
+                          <td className="px-3 py-2 num text-right text-muted whitespace-nowrap">
+                            {holdDays != null ? `${holdDays}d` : "—"}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
 
       {/* History */}
-      {history.length > 0 && !result && (
-        <div className="card p-0 overflow-hidden">
-          <div className="px-5 py-4 border-b border-border">
-            <h3 className="text-sm font-semibold">Past Backtests</h3>
+      {isSignedIn && history.length > 0 && (
+        <div className="panel overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-border flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted">
+            <History className="w-3.5 h-3.5" /> Recent Backtest History
           </div>
-          <table className="w-full text-xs">
-            <thead>
-              <tr className="border-b border-border">
-                {["Ticker", "Strategy", "Period", "Return", "Status"].map((h) => (
-                  <th key={h} className="px-4 py-2.5 text-left text-text-muted font-medium">{h}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {history.map((job: any) => (
-                <tr key={job.id} className="border-b border-border last:border-0 hover:bg-surface-high cursor-pointer"
-                  onClick={() => backtestApi.getResult(job.id).then(({ data }) => data.result && setResult(data.result))}>
-                  <td className="px-4 py-2.5 price font-semibold">{job.symbol}</td>
-                  <td className="px-4 py-2.5 text-text-secondary">{job.strategy.replace(/_/g, " ")}</td>
-                  <td className="px-4 py-2.5 text-text-muted">{job.start_date} → {job.end_date}</td>
-                  <td className={clsx("px-4 py-2.5 price font-medium",
-                    job.total_return_pct >= 0 ? "text-accent-green" : "text-accent-red"
-                  )}>
-                    {job.total_return_pct != null ? `${job.total_return_pct >= 0 ? "+" : ""}${job.total_return_pct.toFixed(1)}%` : "—"}
-                  </td>
-                  <td className="px-4 py-2.5">
-                    <StatusBadge status={job.status} />
-                  </td>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-border bg-surface-2/60 text-[11px] font-mono uppercase tracking-wider text-muted">
+                  <th className="px-3 py-2 font-medium">Ticker</th>
+                  <th className="px-3 py-2 font-medium">Strategy</th>
+                  <th className="px-3 py-2 font-medium">Window</th>
+                  <th className="px-3 py-2 font-medium text-right">Return</th>
+                  <th className="px-3 py-2 font-medium text-right">NIFTY 50</th>
+                  <th className="px-3 py-2 font-medium text-right">Status</th>
+                  <th className="px-3 py-2 font-medium text-right">Run At</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {history.map((item) => (
+                  <tr
+                    key={item.id}
+                    onClick={() => loadHistoryJob(item)}
+                    className="hover:bg-surface-2/50 cursor-pointer transition-colors"
+                  >
+                    <td className="px-3 py-2 font-mono font-semibold text-ink">{item.symbol}</td>
+                    <td className="px-3 py-2 text-ink">{item.strategy}</td>
+                    <td className="px-3 py-2 num text-muted whitespace-nowrap">
+                      {item.start_date} → {item.end_date}
+                    </td>
+                    <td
+                      className="px-3 py-2 num text-right whitespace-nowrap"
+                      style={{
+                        color:
+                          item.total_return_pct == null
+                            ? "var(--muted)"
+                            : item.total_return_pct >= 0
+                            ? "var(--gain)"
+                            : "var(--loss)",
+                      }}
+                    >
+                      {formatPct(item.total_return_pct)}
+                    </td>
+                    <td className="px-3 py-2 num text-right text-muted whitespace-nowrap">
+                      {formatPct(item.benchmark_return_pct)}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-right text-muted">{item.status}</td>
+                    <td className="px-3 py-2 num text-right text-muted whitespace-nowrap">
+                      {formatIST(item.created_at)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </div>
   );
 }
 
-function StatCard({ label, value, color, sub }: { label: string; value: string; color?: string; sub?: string }) {
+function KpiCard({
+  label,
+  value,
+  subtitle,
+  tone,
+}: {
+  label: string;
+  value: string;
+  subtitle?: string;
+  tone: "gain" | "loss" | "neutral";
+}) {
+  const color =
+    tone === "gain" ? "var(--gain)" : tone === "loss" ? "var(--loss)" : "var(--ink)";
   return (
-    <div className="card text-center">
-      <div className={clsx("price text-2xl font-bold mb-1", color ?? "text-text-primary")}>{value}</div>
-      <div className="text-xs text-text-muted">{label}</div>
-      {sub && <div className="text-2xs text-text-muted mt-0.5">{sub}</div>}
+    <div className="panel p-3 space-y-0.5">
+      <div className="text-[11px] text-muted truncate">{label}</div>
+      <div className="num text-base font-semibold" style={{ color }}>
+        {value}
+      </div>
+      {subtitle && <div className="num text-[10px] text-muted">{subtitle}</div>}
     </div>
   );
 }
 
-function StatusBadge({ status }: { status: string }) {
-  const map: Record<string, string> = {
-    done: "text-accent-green",
-    running: "text-accent-blue",
-    queued: "text-accent-amber",
-    failed: "text-accent-red",
-  };
-  return <span className={clsx("text-2xs font-medium", map[status] ?? "text-text-muted")}>{status}</span>;
+export default function BacktestPage() {
+  return (
+    <Suspense fallback={<div className="panel p-6 text-xs text-muted">Loading Backtester...</div>}>
+      <BacktestContent />
+    </Suspense>
+  );
 }

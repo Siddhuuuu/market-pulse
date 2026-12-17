@@ -6,7 +6,7 @@ import structlog
 from app.core.config import settings
 from app.db.session import init_db
 from app.db.redis import get_redis, close_redis
-from app.api.routes import auth, market, alerts, backtest, stream, system
+from app.api.routes import auth, market, markets, alerts, backtest, stream, system
 
 logger = structlog.get_logger()
 
@@ -40,6 +40,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
+    allow_origin_regex=settings.CORS_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -48,6 +49,7 @@ app.add_middleware(
 # Register routes
 app.include_router(auth.router)
 app.include_router(market.router)
+app.include_router(markets.router)
 app.include_router(alerts.router)
 app.include_router(backtest.router)
 app.include_router(stream.router)

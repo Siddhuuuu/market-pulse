@@ -12,6 +12,7 @@ psycopg2-binary==2.9.9
 # Redis
 redis[hiredis]==5.1.1
 celery[redis]==5.4.0
+kombu>=5.3.4,<5.5.0
 
 # Auth
 python-jose[cryptography]==3.3.0
@@ -40,3 +41,4 @@ python-dotenv==1.0.1
 structlog==24.4.0
 tenacity==9.0.0
 orjson==3.10.10
+packaging>=24.0

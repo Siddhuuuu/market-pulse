@@ -9,8 +9,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from app.db.session import Base
-from app.models import user, market, alert, backtest  # noqa — register models
+from app.db.session import Base, normalize_async_database_url
+from app.models import user, market, alert, backtest, india  # noqa — register models
 
 config = context.config
 
@@ -19,10 +19,12 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
-# Override with env var if present — keep +asyncpg since we use async_engine_from_config below
+# Override with env var if present — normalize Neon/Render URLs for asyncpg
 database_url = os.environ.get("DATABASE_URL", "")
+connect_args: dict = {}
 if database_url:
-    config.set_main_option("sqlalchemy.url", database_url)
+    clean_url, connect_args = normalize_async_database_url(database_url)
+    config.set_main_option("sqlalchemy.url", clean_url)
 
 
 def run_migrations_offline() -> None:
@@ -48,6 +50,7 @@ async def run_async_migrations() -> None:
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=connect_args,
     )
     async with connectable.connect() as connection:
         await connection.run_sync(do_run_migrations)

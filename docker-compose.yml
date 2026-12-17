@@ -40,7 +40,6 @@ services:
       - DATABASE_URL=postgresql+asyncpg://marketpulse:${POSTGRES_PASSWORD:-marketpulse_dev}@postgres:5432/marketpulse
       - REDIS_URL=redis://redis:6379/0
       - SECRET_KEY=${SECRET_KEY:-dev_secret_key_change_in_prod}
-      - MASSIVE_API_KEY=${MASSIVE_API_KEY:-}
       - ALPHA_VANTAGE_KEY=${ALPHA_VANTAGE_KEY:-}
       - TWELVE_DATA_KEY=${TWELVE_DATA_KEY:-}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
@@ -61,7 +60,6 @@ services:
       - DATABASE_URL=postgresql+asyncpg://marketpulse:${POSTGRES_PASSWORD:-marketpulse_dev}@postgres:5432/marketpulse
       - REDIS_URL=redis://redis:6379/0
       - SECRET_KEY=${SECRET_KEY:-dev_secret_key_change_in_prod}
-      - MASSIVE_API_KEY=${MASSIVE_API_KEY:-}
       - ALPHA_VANTAGE_KEY=${ALPHA_VANTAGE_KEY:-}
       - TWELVE_DATA_KEY=${TWELVE_DATA_KEY:-}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
@@ -82,7 +80,6 @@ services:
       - DATABASE_URL=postgresql+asyncpg://marketpulse:${POSTGRES_PASSWORD:-marketpulse_dev}@postgres:5432/marketpulse
       - REDIS_URL=redis://redis:6379/0
       - SECRET_KEY=${SECRET_KEY:-dev_secret_key_change_in_prod}
-      - MASSIVE_API_KEY=${MASSIVE_API_KEY:-}
       - ALPHA_VANTAGE_KEY=${ALPHA_VANTAGE_KEY:-}
       - TWELVE_DATA_KEY=${TWELVE_DATA_KEY:-}
     volumes:

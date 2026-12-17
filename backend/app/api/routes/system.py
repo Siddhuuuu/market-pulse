@@ -1,12 +1,13 @@
+from typing import Optional
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, text
+from sqlalchemy import text
 import structlog
 
 from app.db.session import get_db
 from app.db.redis import get_redis
 from app.models.user import User
-from app.api.deps import get_current_user
+from app.api.deps import get_optional_user
 from app.providers.chain import build_provider_chain
 from app.services.scheduler import scheduler
 from app.core.config import settings
@@ -38,7 +39,7 @@ async def health_check(db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/providers/status")
-async def provider_status(current_user: User = Depends(get_current_user)):
+async def provider_status(_user: Optional[User] = Depends(get_optional_user)):
     provider = build_provider_chain(settings)
     status = provider.get_token_status()
     return {
@@ -48,7 +49,7 @@ async def provider_status(current_user: User = Depends(get_current_user)):
 
 
 @router.get("/scheduler/stats")
-async def scheduler_stats(current_user: User = Depends(get_current_user)):
+async def scheduler_stats(_user: Optional[User] = Depends(get_optional_user)):
     stats = await scheduler.get_stats()
     tracked = await scheduler.get_all_tracked()
     provider = build_provider_chain(settings)

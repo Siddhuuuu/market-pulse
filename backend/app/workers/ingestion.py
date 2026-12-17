@@ -1,23 +1,26 @@
 """
-Ingestion worker — the heart of MarketPulse.
-Runs on Celery Beat schedule.
-Fetches tickers from priority queue, calls provider chain, publishes to Redis Streams.
+Ingestion worker — runs on Celery Beat schedule.
+Fetches tickers from priority queue, calls provider chain, upserts bars/indicators,
+and publishes to Redis Streams.
 """
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import structlog
-from celery import shared_task
+from sqlalchemy import select, func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.workers.celery_app import celery_app
 from app.core.config import settings
+from app.db.session import WorkerSessionLocal
+from app.models.market import PriceBar, Indicator, WatchlistItem
+from app.models.user import User
 from app.providers.chain import build_provider_chain
 from app.services.scheduler import scheduler
-from app.services.indicators import compute_indicators, IndicatorSnapshot
+from app.services.indicators import compute_indicators
 
 logger = structlog.get_logger()
 
-# Module-level provider chain (reused across task calls)
 _provider_chain = None
 
 
@@ -40,16 +43,9 @@ def ingestion_tick(self):
 
 async def _ingestion_tick_async():
     import redis.asyncio as aioredis
-    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
-    from sqlalchemy import select, func
-    from app.models.market import PriceBar, Indicator, WatchlistItem
-    from app.models.alert import AlertRule
 
     provider = get_provider()
     redis = aioredis.from_url(settings.REDIS_URL, encoding="utf-8", decode_responses=True)
-
-    engine = create_async_engine(settings.DATABASE_URL, pool_pre_ping=True)
-    SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
     try:
         due_tickers = await scheduler.get_due_tickers(max_count=5)
@@ -58,7 +54,7 @@ async def _ingestion_tick_async():
 
         logger.info("ingestion.tick", due_count=len(due_tickers))
 
-        async with SessionLocal() as db:
+        async with WorkerSessionLocal() as db:
             for symbol in due_tickers:
                 try:
                     bars = await provider.get_bars(symbol, limit=300)
@@ -68,35 +64,49 @@ async def _ingestion_tick_async():
                     latest = bars[-1]
                     indicators = compute_indicators(bars)
 
-                    # Save to DB
-                    db.add(PriceBar(
-                        symbol=symbol,
-                        ts=latest.ts,
-                        open=latest.open,
-                        high=latest.high,
-                        low=latest.low,
-                        close=latest.close,
-                        volume=latest.volume,
-                        source=latest.source,
-                    ))
+                    bar_stmt = pg_insert(PriceBar).values({
+                        "symbol": symbol,
+                        "ts": latest.ts,
+                        "open": latest.open,
+                        "high": latest.high,
+                        "low": latest.low,
+                        "close": latest.close,
+                        "volume": latest.volume,
+                        "source": latest.source,
+                    }).on_conflict_do_update(
+                        index_elements=[PriceBar.symbol, PriceBar.ts],
+                        set_={
+                            "open": latest.open,
+                            "high": latest.high,
+                            "low": latest.low,
+                            "close": latest.close,
+                            "volume": latest.volume,
+                            "source": latest.source,
+                        },
+                    )
+                    await db.execute(bar_stmt)
 
                     if indicators:
-                        db.add(Indicator(
-                            symbol=symbol,
-                            ts=latest.ts,
-                            rsi_14=indicators.rsi_14,
-                            macd=indicators.macd,
-                            macd_signal=indicators.macd_signal,
-                            macd_hist=indicators.macd_hist,
-                            bb_upper=indicators.bb_upper,
-                            bb_middle=indicators.bb_middle,
-                            bb_lower=indicators.bb_lower,
-                            volume_zscore=indicators.volume_zscore,
-                            week_52_high=indicators.week_52_high,
-                            week_52_low=indicators.week_52_low,
-                        ))
+                        ind_values = {
+                            "symbol": symbol,
+                            "ts": latest.ts,
+                            "rsi_14": indicators.rsi_14,
+                            "macd": indicators.macd,
+                            "macd_signal": indicators.macd_signal,
+                            "macd_hist": indicators.macd_hist,
+                            "bb_upper": indicators.bb_upper,
+                            "bb_middle": indicators.bb_middle,
+                            "bb_lower": indicators.bb_lower,
+                            "volume_zscore": indicators.volume_zscore,
+                            "week_52_high": indicators.week_52_high,
+                            "week_52_low": indicators.week_52_low,
+                        }
+                        ind_stmt = pg_insert(Indicator).values(ind_values).on_conflict_do_update(
+                            index_elements=[Indicator.symbol, Indicator.ts],
+                            set_={k: v for k, v in ind_values.items() if k not in ("symbol", "ts")},
+                        )
+                        await db.execute(ind_stmt)
 
-                    # Publish to Redis Stream
                     stream_data = {
                         "symbol": symbol,
                         "ts": latest.ts.isoformat(),
@@ -126,15 +136,11 @@ async def _ingestion_tick_async():
                         approximate=True,
                     )
 
-                    # Also cache latest indicators as hash
                     if indicators:
                         await redis.hset(f"indicators:{symbol}", mapping={
                             k: str(v) for k, v in stream_data.items()
                         })
                         await redis.expire(f"indicators:{symbol}", 3600)
-
-                    # Evaluate signals
-                    if indicators:
                         await _evaluate_signals(db, redis, symbol, latest.close, indicators, latest.source)
 
                     await scheduler.mark_fetched(symbol)
@@ -146,26 +152,11 @@ async def _ingestion_tick_async():
             await db.commit()
     finally:
         await redis.aclose()
-        await engine.dispose()
 
 
 async def _evaluate_signals(db, redis, symbol: str, price: float, indicators, source: str):
     """Check alert rules and publish to user alert streams."""
     from app.services.signal_engine import signal_engine
-    from app.services.indicators import IndicatorSnapshot
-
-    ind_snapshot = IndicatorSnapshot(
-        rsi_14=indicators.rsi_14,
-        macd=indicators.macd,
-        macd_signal=indicators.macd_signal,
-        macd_hist=indicators.macd_hist,
-        bb_upper=indicators.bb_upper,
-        bb_middle=indicators.bb_middle,
-        bb_lower=indicators.bb_lower,
-        volume_zscore=indicators.volume_zscore,
-        week_52_high=indicators.week_52_high,
-        week_52_low=indicators.week_52_low,
-    )
 
     ind_dict = {
         "rsi_14": indicators.rsi_14,
@@ -186,14 +177,12 @@ async def _evaluate_signals(db, redis, symbol: str, price: float, indicators, so
         user_id = alert["user_id"]
         payload = alert["payload"]
 
-        # Push to user alert stream
         await redis.xadd(
             f"alerts:{user_id}",
             {"data": json.dumps(payload)},
             maxlen=100,
         )
 
-        # Queue Telegram delivery
         from app.workers.alert_worker import deliver_telegram_alert
         deliver_telegram_alert.delay(user_id, payload)
 
@@ -205,42 +194,25 @@ def sync_watcher_counts(self):
 
 
 async def _sync_watcher_counts_async():
-    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
-    from sqlalchemy import select, func
-    from datetime import datetime, timezone, timedelta
-    from app.models.market import WatchlistItem
-    from app.models.user import User
+    async with WorkerSessionLocal() as db:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=30)
 
-    engine = create_async_engine(settings.DATABASE_URL, pool_pre_ping=True)
-    SessionLocal = async_sessionmaker(engine, class_=AsyncSession)
+        result = await db.execute(
+            select(WatchlistItem.symbol, func.count().label("cnt"))
+            .join(User, User.id == WatchlistItem.user_id)
+            .where(User.last_active_at >= cutoff)
+            .group_by(WatchlistItem.symbol)
+        )
+        rows = result.all()
 
-    try:
-        async with SessionLocal() as db:
-            cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+        all_symbols_result = await db.execute(select(WatchlistItem.symbol).distinct())
+        all_symbols = {r[0] for r in all_symbols_result.all()}
+        active_symbols = {r[0] for r in rows}
+        stale = all_symbols - active_symbols
+        for stale_symbol in stale:
+            await scheduler.remove_ticker(stale_symbol)
 
-            # Only count watchers active in the last 30 days —
-            # abandoned accounts naturally stop contributing to fetch priority
-            result = await db.execute(
-                select(WatchlistItem.symbol, func.count().label("cnt"))
-                .join(User, User.id == WatchlistItem.user_id)
-                .where(User.last_active_at >= cutoff)
-                .group_by(WatchlistItem.symbol)
-            )
-            rows = result.all()
+        for symbol, count in rows:
+            await scheduler.add_ticker(symbol, watcher_count=count)
 
-            # Unschedule any symbol that dropped to zero active watchers
-            all_symbols_result = await db.execute(
-                select(WatchlistItem.symbol).distinct()
-            )
-            all_symbols = {r[0] for r in all_symbols_result.all()}
-            active_symbols = {r[0] for r in rows}
-            stale = all_symbols - active_symbols
-            for stale_symbol in stale:
-                await scheduler.remove_ticker(stale_symbol)
-
-            for symbol, count in rows:
-                await scheduler.add_ticker(symbol, watcher_count=count)
-
-            logger.info("scheduler.sync_complete", ticker_count=len(rows), stale_removed=len(stale))
-    finally:
-        await engine.dispose()
+        logger.info("scheduler.sync_complete", ticker_count=len(rows), stale_removed=len(stale))

@@ -1,10 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from pydantic import BaseModel
 from datetime import date
 import structlog
 
+from app.core.config import settings
 from app.db.session import get_db
 from app.models.user import User
 from app.models.backtest import BacktestJob
@@ -27,6 +28,7 @@ class BacktestRequest(BaseModel):
 @router.post("", status_code=202)
 async def queue_backtest(
     body: BacktestRequest,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -52,11 +54,14 @@ async def queue_backtest(
     await db.commit()
     await db.refresh(job)
 
-    # Dispatch to Celery worker
-    from app.workers.backtest_worker import run_backtest
-    run_backtest.delay(str(job.id))
+    if settings.RUN_BACKTEST_INLINE:
+        from app.workers.backtest_worker import execute_backtest_job
+        background_tasks.add_task(execute_backtest_job, str(job.id))
+    else:
+        from app.workers.backtest_worker import run_backtest
+        run_backtest.delay(str(job.id))
 
-    return {"job_id": str(job.id), "status": "queued"}
+    return {"job_id": str(job.id), "status": "queued", "inline": settings.RUN_BACKTEST_INLINE}
 
 
 @router.get("/strategies")
@@ -92,8 +97,12 @@ async def get_backtest_history(
             "start_date": j.start_date.isoformat(),
             "end_date": j.end_date.isoformat(),
             "status": j.status,
+            "benchmark_symbol": j.result.get("benchmark_symbol", "NIFTY50") if j.result else "NIFTY50",
             "total_return_pct": j.result.get("total_return_pct") if j.result else None,
-            "spy_return_pct": j.result.get("spy_return_pct") if j.result else None,
+            "benchmark_return_pct": (
+                j.result.get("benchmark_return_pct", j.result.get("spy_return_pct"))
+                if j.result else None
+            ),
             "created_at": j.created_at.isoformat(),
         }
         for j in jobs

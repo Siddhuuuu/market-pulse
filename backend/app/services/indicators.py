@@ -54,6 +54,69 @@ def compute_ema(values: np.ndarray, period: int) -> np.ndarray:
     return ema
 
 
+def compute_rsi_series(closes: np.ndarray, period: int = 14) -> np.ndarray:
+    """Vectorized O(n) Wilder RSI series; entries before warmup are NaN."""
+    n = len(closes)
+    out = np.full(n, np.nan, dtype=float)
+    if n < period + 1:
+        return out
+    deltas = np.diff(closes)
+    gains = np.where(deltas > 0, deltas, 0.0)
+    losses = np.where(deltas < 0, -deltas, 0.0)
+
+    avg_gain = float(np.mean(gains[:period]))
+    avg_loss = float(np.mean(losses[:period]))
+    out[period] = 100.0 if avg_loss == 0 else round(100.0 - (100.0 / (1.0 + avg_gain / avg_loss)), 2)
+
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+        out[i + 1] = 100.0 if avg_loss == 0 else round(100.0 - (100.0 / (1.0 + avg_gain / avg_loss)), 2)
+    return out
+
+
+def compute_macd_series(
+    closes: np.ndarray, fast: int = 12, slow: int = 26, signal: int = 9
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """O(n) MACD, signal, and histogram arrays; entries before warmup are NaN."""
+    n = len(closes)
+    nan_arr = np.full(n, np.nan, dtype=float)
+    if n < slow + signal:
+        return nan_arr, nan_arr.copy(), nan_arr.copy()
+
+    ema_fast = compute_ema(closes, fast)
+    ema_slow = compute_ema(closes, slow)
+    macd_line = ema_fast - ema_slow
+    sig_tail = compute_ema(macd_line[slow - 1:], signal)
+
+    macd_out = np.full(n, np.nan, dtype=float)
+    sig_out = np.full(n, np.nan, dtype=float)
+    hist_out = np.full(n, np.nan, dtype=float)
+
+    start_idx = slow + signal - 2
+    macd_out[start_idx:] = macd_line[start_idx:]
+    sig_out[slow - 1 + signal - 1:] = sig_tail[signal - 1:]
+    hist_out[start_idx:] = macd_out[start_idx:] - sig_out[start_idx:]
+    return macd_out, sig_out, hist_out
+
+
+def compute_bollinger_series(
+    closes: np.ndarray, period: int = 20, std_dev: float = 2.0
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """O(n) rolling Bollinger Bands (upper, middle, lower)."""
+    s = pd.Series(closes, dtype=float)
+    mid = s.rolling(period).mean()
+    std = s.rolling(period).std(ddof=1)
+    upper = mid + std_dev * std
+    lower = mid - std_dev * std
+    return upper.to_numpy(), mid.to_numpy(), lower.to_numpy()
+
+
+def compute_sma_series(values: np.ndarray, period: int) -> np.ndarray:
+    """O(n) simple moving average series."""
+    return pd.Series(values, dtype=float).rolling(period).mean().to_numpy()
+
+
 def compute_macd(closes: np.ndarray, fast: int = 12, slow: int = 26, signal: int = 9):
     """MACD, signal line, and histogram."""
     if len(closes) < slow + signal:

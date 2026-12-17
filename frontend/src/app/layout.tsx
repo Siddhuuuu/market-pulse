@@ -1,7 +1,8 @@
-import type { Metadata } from "next";
-import { Inter } from "next/font/google";
+import type { Metadata, Viewport } from "next";
+import { Inter, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { Providers } from "./providers";
+import { AppShell } from "@/components/layout/AppShell";
 
 const inter = Inter({
   subsets: ["latin"],
@@ -9,10 +10,43 @@ const inter = Inter({
   display: "swap",
 });
 
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ["latin"],
+  variable: "--font-mono",
+  display: "swap",
+});
+
 export const metadata: Metadata = {
-  title: "MarketPulse — Market Intelligence",
-  description: "Provider-agnostic market intelligence. Live signals, composite alerts, backtesting.",
+  title: "MarketPulse India — NSE/BSE Market Intelligence",
+  description:
+    "Editorial Indian market intelligence: Nifty 500 heatmap, market breadth, movers, screener, ETFs, MTF leverage book, and Nifty 50 backtester.",
 };
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+};
+
+const ANTI_FOUC_SCRIPT = `
+(function() {
+  try {
+    var raw = localStorage.getItem('mp-preferences');
+    if (raw) {
+      var parsed = JSON.parse(raw);
+      var st = parsed && parsed.state ? parsed.state : parsed;
+      if (st && st.theme) document.documentElement.dataset.theme = st.theme;
+      if (st && st.palette) document.documentElement.dataset.palette = st.palette;
+    } else {
+      document.documentElement.dataset.theme = 'paper';
+      document.documentElement.dataset.palette = 'green-red';
+    }
+  } catch (e) {
+    document.documentElement.dataset.theme = 'paper';
+    document.documentElement.dataset.palette = 'green-red';
+  }
+})();
+`;
 
 export default function RootLayout({
   children,
@@ -20,19 +54,20 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className={inter.variable}>
+    <html
+      lang="en"
+      data-theme="paper"
+      data-palette="green-red"
+      className={`${inter.variable} ${jetbrainsMono.variable}`}
+      suppressHydrationWarning
+    >
       <head>
-        <link
-          rel="preconnect"
-          href="https://fonts.googleapis.com"
-        />
-        <link
-          href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap"
-          rel="stylesheet"
-        />
+        <script dangerouslySetInnerHTML={{ __html: ANTI_FOUC_SCRIPT }} />
       </head>
-      <body className="bg-bg text-text-primary antialiased">
-        <Providers>{children}</Providers>
+      <body className="bg-bg text-ink antialiased">
+        <Providers>
+          <AppShell>{children}</AppShell>
+        </Providers>
       </body>
     </html>
   );

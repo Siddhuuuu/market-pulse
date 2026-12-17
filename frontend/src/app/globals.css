@@ -3,110 +3,124 @@
 @tailwind utilities;
 
 @layer base {
-  :root {
-    --bg: #0a0a0f;
-    --surface: #111118;
-    --surface-high: #1a1a24;
-    --border: #2a2a3a;
-    --text-primary: #f0f0ff;
-    --text-secondary: #8888aa;
-    --text-muted: #55557a;
-    --accent-blue: #3b82f6;
-    --accent-green: #22c55e;
-    --accent-red: #ef4444;
-    --accent-amber: #f59e0b;
-    --accent-purple: #a855f7;
+  :root,
+  html[data-theme="paper"] {
+    --bg: #faf9f6;
+    --surface: #ffffff;
+    --surface-2: #f3f1ec;
+    --ink: #111318;
+    --muted: #5c616e;
+    --border: #e4e1d8;
+    --border-strong: #cdc8ba;
+    --accent: #1d4ed8;
+    --accent-soft: rgba(29, 78, 216, 0.08);
+    --gain: #15803d;
+    --gain-soft: rgba(21, 128, 61, 0.1);
+    --loss: #dc2626;
+    --loss-soft: rgba(220, 38, 38, 0.1);
+    color-scheme: light;
+  }
+
+  html[data-theme="winter"] {
+    --bg: #f6f8fb;
+    --surface: #ffffff;
+    --surface-2: #edf1f7;
+    --ink: #0f172a;
+    --muted: #526074;
+    --border: #dce3ee;
+    --border-strong: #c2cde0;
+    --accent: #2563eb;
+    --accent-soft: rgba(37, 99, 235, 0.08);
+    --gain: #15803d;
+    --gain-soft: rgba(21, 128, 61, 0.1);
+    --loss: #dc2626;
+    --loss-soft: rgba(220, 38, 38, 0.1);
+    color-scheme: light;
+  }
+
+  html[data-theme="terminal"] {
+    --bg: #0b0e11;
+    --surface: #12161c;
+    --surface-2: #191f28;
+    --ink: #eef1f6;
+    --muted: #8b94a3;
+    --border: #232a35;
+    --border-strong: #333e4f;
+    --accent: #60a5fa;
+    --accent-soft: rgba(96, 165, 250, 0.12);
+    --gain: #22c55e;
+    --gain-soft: rgba(34, 197, 94, 0.14);
+    --loss: #ef4444;
+    --loss-soft: rgba(239, 68, 68, 0.14);
+    color-scheme: dark;
+  }
+
+  html[data-theme="high-contrast"] {
+    --bg: #000000;
+    --surface: #0a0a0a;
+    --surface-2: #141414;
+    --ink: #ffffff;
+    --muted: #b8c0cc;
+    --border: #383838;
+    --border-strong: #585858;
+    --accent: #60a5fa;
+    --accent-soft: rgba(96, 165, 250, 0.16);
+    --gain: #22c55e;
+    --gain-soft: rgba(34, 197, 94, 0.18);
+    --loss: #ef4444;
+    --loss-soft: rgba(239, 68, 68, 0.18);
+    color-scheme: dark;
+  }
+
+  /* Colorblind-safe palette overrides */
+  html[data-palette="blue-orange"] {
+    --gain: #2563eb;
+    --gain-soft: rgba(37, 99, 235, 0.12);
+    --loss: #ea580c;
+    --loss-soft: rgba(234, 88, 12, 0.12);
+  }
+  html[data-theme="terminal"][data-palette="blue-orange"],
+  html[data-theme="high-contrast"][data-palette="blue-orange"] {
+    --gain: #3b82f6;
+    --gain-soft: rgba(59, 130, 246, 0.16);
+    --loss: #f97316;
+    --loss-soft: rgba(249, 115, 22, 0.16);
   }
 
   * {
     box-sizing: border-box;
-    margin: 0;
-    padding: 0;
   }
 
   html,
   body {
-    height: 100%;
     background-color: var(--bg);
-    color: var(--text-primary);
-    font-family: "Inter", system-ui, sans-serif;
+    color: var(--ink);
+    font-family: var(--font-inter), system-ui, -apple-system, sans-serif;
     -webkit-font-smoothing: antialiased;
-  }
-
-  /* Scrollbar */
-  ::-webkit-scrollbar {
-    width: 4px;
-    height: 4px;
-  }
-  ::-webkit-scrollbar-track {
-    background: var(--surface);
-  }
-  ::-webkit-scrollbar-thumb {
-    background: var(--border);
-    border-radius: 2px;
-  }
-  ::-webkit-scrollbar-thumb:hover {
-    background: var(--text-muted);
   }
 }
 
-@layer components {
-  /* Mono numbers — prices never shift width */
-  .price {
-    font-family: "JetBrains Mono", monospace;
+@layer utilities {
+  .tabular {
     font-variant-numeric: tabular-nums;
-    font-feature-settings: "tnum";
   }
 
-  /* Card */
-  .card {
-    @apply bg-surface border border-border rounded p-4;
+  .num {
+    font-family: var(--font-mono), ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
   }
 
-  /* Hairline divider */
-  .divider {
-    @apply border-t border-border;
+  .panel {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
   }
 
-  /* Pill badge */
-  .badge {
-    @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-sm text-2xs font-medium;
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
   }
-
-  /* Flash animations for price updates */
-  .flash-up {
-    animation: flash-green 250ms ease-out forwards;
-  }
-  .flash-down {
-    animation: flash-red 250ms ease-out forwards;
-  }
-
-  @keyframes flash-green {
-    0% { background-color: rgba(34, 197, 94, 0.25); }
-    100% { background-color: transparent; }
-  }
-  @keyframes flash-red {
-    0% { background-color: rgba(239, 68, 68, 0.25); }
-    100% { background-color: transparent; }
-  }
-
-  /* Alert slide-in */
-  .alert-slide-in {
-    animation: slide-in 300ms ease-out forwards;
-  }
-  @keyframes slide-in {
-    0% { transform: translateY(-12px); opacity: 0; }
-    100% { transform: translateY(0); opacity: 1; }
-  }
-
-  /* Skeleton pulse */
-  .skeleton {
-    @apply bg-surface-high animate-pulse rounded;
-  }
-
-  /* Focus ring */
-  *:focus-visible {
-    outline: 2px solid var(--accent-blue);
-    outline-offset: 2px;
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
   }
 }

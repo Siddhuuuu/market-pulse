@@ -1,15 +1,15 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import { User, WatchlistItem, AlertLogEntry, PriceEvent } from "@/types";
+import { AuthUser, PaletteMode, ThemeMode } from "@/types/market";
 
 // ─── Auth Store ───────────────────────────────────────────────────────────────
 
 interface AuthState {
-  user: User | null;
+  user: AuthUser | null;
   accessToken: string | null;
   refreshToken: string | null;
   setTokens: (access: string, refresh: string) => void;
-  setUser: (user: User) => void;
+  setUser: (user: AuthUser | null) => void;
   logout: () => void;
 }
 
@@ -39,7 +39,7 @@ export const useAuthStore = create<AuthState>()(
       },
     }),
     {
-      name: "auth-store",
+      name: "mp-auth",
       partialize: (s) => ({
         user: s.user,
         accessToken: s.accessToken,
@@ -49,113 +49,107 @@ export const useAuthStore = create<AuthState>()(
   )
 );
 
-// ─── Market Store ─────────────────────────────────────────────────────────────
+// ─── Preferences Store (ChartRow Theme + Colorblind Palette) ─────────────────
 
-interface MarketState {
-  watchlist: WatchlistItem[];
-  livePrices: Record<string, PriceEvent>;
-  flashState: Record<string, "up" | "down" | null>;
-  setWatchlist: (items: WatchlistItem[]) => void;
-  updateLivePrice: (event: PriceEvent) => void;
-  removeFromWatchlist: (symbol: string) => void;
+interface PreferencesState {
+  theme: ThemeMode;
+  palette: PaletteMode;
+  showTurningPoints: boolean;
+  showHoverPreviews: boolean;
+  setTheme: (theme: ThemeMode) => void;
+  setPalette: (palette: PaletteMode) => void;
+  setShowTurningPoints: (show: boolean) => void;
+  setShowHoverPreviews: (show: boolean) => void;
 }
 
-export const useMarketStore = create<MarketState>((set, get) => ({
-  watchlist: [],
-  livePrices: {},
-  flashState: {},
+function applyHtmlAttrs(theme: ThemeMode, palette: PaletteMode) {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.palette = palette;
+  }
+}
 
-  setWatchlist: (items) => set({ watchlist: items }),
+export const usePreferencesStore = create<PreferencesState>()(
+  persist(
+    (set, get) => ({
+      theme: "paper",
+      palette: "green-red",
+      showTurningPoints: true,
+      showHoverPreviews: true,
 
-  updateLivePrice: (event) => {
-    const prev = get().livePrices[event.symbol];
-    const direction =
-      prev && event.price !== prev.price
-        ? event.price > prev.price
-          ? "up"
-          : "down"
-        : null;
-
-    set((s) => ({
-      livePrices: { ...s.livePrices, [event.symbol]: event },
-      flashState: { ...s.flashState, [event.symbol]: direction },
-    }));
-
-    // Clear flash after animation
-    if (direction) {
-      setTimeout(() => {
-        set((s) => ({
-          flashState: { ...s.flashState, [event.symbol]: null },
-        }));
-      }, 250);
+      setTheme: (theme) => {
+        applyHtmlAttrs(theme, get().palette);
+        set({ theme });
+      },
+      setPalette: (palette) => {
+        applyHtmlAttrs(get().theme, palette);
+        set({ palette });
+      },
+      setShowTurningPoints: (showTurningPoints) => set({ showTurningPoints }),
+      setShowHoverPreviews: (showHoverPreviews) => set({ showHoverPreviews }),
+    }),
+    {
+      name: "mp-preferences",
+      onRehydrateStorage: () => (state) => {
+        if (state) {
+          applyHtmlAttrs(state.theme, state.palette);
+        }
+      },
     }
-  },
+  )
+);
 
-  removeFromWatchlist: (symbol) =>
-    set((s) => ({
-      watchlist: s.watchlist.filter((i) => i.symbol !== symbol),
-    })),
-}));
+// ─── Guest Watchlist Store (localStorage) ────────────────────────────────────
 
-// ─── Alert Store ──────────────────────────────────────────────────────────────
+const DEFAULT_INDIAN_WATCHLIST = ["RELIANCE", "TCS", "HDFCBANK", "INFY", "NIFTYBEES"];
 
-interface AlertState {
-  alerts: AlertLogEntry[];
-  unreadCount: number;
-  addAlert: (alert: AlertLogEntry) => void;
-  setAlerts: (alerts: AlertLogEntry[]) => void;
-  markRead: () => void;
+interface WatchlistState {
+  symbols: string[];
+  hasCustomized: boolean;
+  toggleSymbol: (symbol: string) => void;
+  addSymbol: (symbol: string) => void;
+  removeSymbol: (symbol: string) => void;
+  isWatched: (symbol: string) => boolean;
 }
 
-export const useAlertStore = create<AlertState>((set) => ({
-  alerts: [],
-  unreadCount: 0,
+export const useWatchlistStore = create<WatchlistState>()(
+  persist(
+    (set, get) => ({
+      symbols: DEFAULT_INDIAN_WATCHLIST,
+      hasCustomized: false,
 
-  addAlert: (alert) =>
-    set((s) => ({
-      alerts: [alert, ...s.alerts].slice(0, 100),
-      unreadCount: s.unreadCount + 1,
-    })),
+      toggleSymbol: (symbol) => {
+        const clean = symbol.trim().toUpperCase();
+        const exists = get().symbols.includes(clean);
+        set({
+          symbols: exists
+            ? get().symbols.filter((s) => s !== clean)
+            : [clean, ...get().symbols].slice(0, 50),
+          hasCustomized: true,
+        });
+      },
 
-  setAlerts: (alerts) => set({ alerts }),
+      addSymbol: (symbol) => {
+        const clean = symbol.trim().toUpperCase();
+        if (!clean || get().symbols.includes(clean)) return;
+        set({
+          symbols: [clean, ...get().symbols].slice(0, 50),
+          hasCustomized: true,
+        });
+      },
 
-  markRead: () => set({ unreadCount: 0 }),
-}));
+      removeSymbol: (symbol) => {
+        const clean = symbol.trim().toUpperCase();
+        set({
+          symbols: get().symbols.filter((s) => s !== clean),
+          hasCustomized: true,
+        });
+      },
 
-// ─── UI Store ─────────────────────────────────────────────────────────────────
-
-interface UIState {
-  sidebarOpen: boolean;
-  cmdKOpen: boolean;
-  toasts: Toast[];
-  setSidebarOpen: (open: boolean) => void;
-  setCmdKOpen: (open: boolean) => void;
-  addToast: (toast: Omit<Toast, "id">) => void;
-  removeToast: (id: string) => void;
-}
-
-export interface Toast {
-  id: string;
-  message: string;
-  type: "success" | "error" | "warning" | "info";
-}
-
-export const useUIStore = create<UIState>((set) => ({
-  sidebarOpen: true,
-  cmdKOpen: false,
-  toasts: [],
-
-  setSidebarOpen: (open) => set({ sidebarOpen: open }),
-  setCmdKOpen: (open) => set({ cmdKOpen: open }),
-
-  addToast: (toast) => {
-    const id = Math.random().toString(36).slice(2);
-    set((s) => ({ toasts: [...s.toasts, { ...toast, id }] }));
-    setTimeout(() => {
-      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, 3000);
-  },
-
-  removeToast: (id) =>
-    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
-}));
+      isWatched: (symbol) => get().symbols.includes(symbol.trim().toUpperCase()),
+    }),
+    {
+      name: "mp_guest_watchlist",
+    }
+  )
+);

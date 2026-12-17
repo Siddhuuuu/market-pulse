@@ -10,11 +10,14 @@ _redis_client: Optional[Redis] = None
 async def get_redis() -> Redis:
     global _redis_client
     if _redis_client is None:
-        _redis_client = aioredis.from_url(
-            settings.REDIS_URL,
-            encoding="utf-8",
-            decode_responses=True,
-        )
+        kwargs = {
+            "encoding": "utf-8",
+            "decode_responses": True,
+            "health_check_interval": 30,
+        }
+        if settings.REDIS_URL.startswith("rediss://"):
+            kwargs["ssl_cert_reqs"] = None
+        _redis_client = aioredis.from_url(settings.REDIS_URL, **kwargs)
     return _redis_client
 
 

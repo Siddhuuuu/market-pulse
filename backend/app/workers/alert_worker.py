@@ -24,17 +24,14 @@ def deliver_telegram_alert(self, user_id: str, payload: dict):
 
 
 async def _deliver_async(task, user_id: str, payload: dict):
-    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
     from sqlalchemy import select
+    from app.db.session import WorkerSessionLocal
     from app.models.user import User
     from app.services.telegram import send_telegram_message
     from app.services.signal_engine import signal_engine
 
-    engine = create_async_engine(settings.DATABASE_URL, pool_pre_ping=True)
-    SessionLocal = async_sessionmaker(engine, class_=AsyncSession)
-
     try:
-        async with SessionLocal() as db:
+        async with WorkerSessionLocal() as db:
             result = await db.execute(select(User).where(User.id == user_id))
             user = result.scalar_one_or_none()
 
@@ -55,5 +52,3 @@ async def _deliver_async(task, user_id: str, payload: dict):
             task.retry(exc=e)
         except task.MaxRetriesExceededError:
             logger.error("telegram.max_retries", user_id=user_id)
-    finally:
-        await engine.dispose()

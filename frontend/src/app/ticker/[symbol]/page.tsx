@@ -1,224 +1,455 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { watchlistApi, alertsApi } from "@/lib/api";
-import { useMarketStore, useUIStore } from "@/store";
-import { useMarketStream } from "@/hooks/useMarketStream";
-import { AlertRule } from "@/types";
+import { useState } from "react";
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { useQuery } from "@tanstack/react-query";
+import {
+  Bell,
+  ChevronRight,
+  Flame,
+  GitCompareArrows,
+  LineChart as LineChartIcon,
+  Star,
+} from "lucide-react";
+import { tickersApi } from "@/lib/api";
+import { ChartRange } from "@/types/market";
+import {
+  formatCr,
+  formatINR,
+  formatIST,
+  formatPct,
+  formatPlainNumber,
+  formatPriceByAsset,
+  formatRelVol,
+} from "@/lib/format";
+import { useWatchlistStore } from "@/store";
+import { QuoteChart } from "@/components/charts/QuoteChart";
 import { clsx } from "clsx";
 
-const PERIODS = ["1W", "1M", "3M", "6M", "1Y", "2Y"] as const;
+export default function TickerQuotePage() {
+  const params = useParams<{ symbol: string }>();
+  const symbol = decodeURIComponent(params.symbol || "").toUpperCase();
+  const [range, setRange] = useState<ChartRange>("1Y");
 
-export default function TickerPage() {
-  const { symbol } = useParams<{ symbol: string }>();
-  const sym = symbol?.toUpperCase() ?? "";
-  const router = useRouter();
-  const queryClient = useQueryClient();
-  const { addToast } = useUIStore();
-  const { livePrices } = useMarketStore();
-  const [period, setPeriod] = useState<typeof PERIODS[number]>("3M");
-  const chartRef = useRef<HTMLDivElement>(null);
-  const chartInstance = useRef<any>(null);
+  const isWatched = useWatchlistStore((s) => s.symbols.includes(symbol));
+  const toggleSymbol = useWatchlistStore((s) => s.toggleSymbol);
 
-  useMarketStream([sym]);
-  const liveData = livePrices[sym];
-
-  const { data: snapshot } = useQuery({
-    queryKey: ["snapshot", sym],
-    queryFn: () => watchlistApi.snapshot(sym).then((r) => r.data),
-    refetchInterval: 30000,
+  const { data: snapshot, isLoading: snapLoading, isError } = useQuery({
+    queryKey: ["ticker", "snapshot", symbol],
+    queryFn: () => tickersApi.snapshot(symbol),
+    enabled: Boolean(symbol),
+    refetchInterval: 60000,
   });
 
-  const { data: bars = [] } = useQuery({
-    queryKey: ["bars", sym, period],
-    queryFn: () => watchlistApi.bars(sym, period).then((r) => r.data),
+  const { data: barsData, isLoading: barsLoading } = useQuery({
+    queryKey: ["ticker", "bars", symbol, range],
+    queryFn: () => tickersApi.bars(symbol, range, true),
+    enabled: Boolean(symbol),
   });
 
-  const { data: rule } = useQuery({
-    queryKey: ["alert-rule", sym],
-    queryFn: () => alertsApi.getRule(sym).then((r) => r.data as AlertRule),
-  });
+  if (snapLoading) {
+    return (
+      <div className="space-y-4">
+        <div className="h-24 panel animate-pulse bg-surface-2" />
+        <div className="h-[420px] panel animate-pulse bg-surface-2" />
+      </div>
+    );
+  }
 
-  const [localRule, setLocalRule] = useState<AlertRule | null>(null);
-  useEffect(() => {
-    if (rule && !localRule) setLocalRule(rule);
-  }, [rule]);
+  if (isError || !snapshot) {
+    return (
+      <div className="panel p-8 text-center space-y-2 max-w-lg mx-auto mt-6">
+        <h1 className="text-base font-semibold text-ink">Symbol &ldquo;{symbol}&rdquo; not found</h1>
+        <p className="text-xs text-muted">
+          Try searching the Indian NSE/BSE catalog with `/` or browse the Screener.
+        </p>
+        <div className="pt-2 flex justify-center gap-2">
+          <Link href="/" className="px-3 py-1.5 rounded border border-border text-xs text-ink">
+            Markets Home
+          </Link>
+          <Link href="/screener" className="px-3 py-1.5 rounded bg-accent text-white text-xs">
+            Open Screener
+          </Link>
+        </div>
+      </div>
+    );
+  }
 
-  const saveRuleMutation = useMutation({
-    mutationFn: (data: AlertRule) => alertsApi.saveRule(sym, data),
-    onSuccess: () => {
-      addToast({ message: "Alert rules saved", type: "success" });
-      queryClient.invalidateQueries({ queryKey: ["alert-rule", sym] });
-    },
-    onError: () => addToast({ message: "Failed to save rules", type: "error" }),
-  });
+  const changeAbs =
+    snapshot.price != null && snapshot.prev_close != null
+      ? snapshot.price - snapshot.prev_close
+      : null;
+  const isUp = (snapshot.change_1d_pct ?? 0) >= 0;
 
-  // lightweight-charts v4 API
-  useEffect(() => {
-    if (!chartRef.current || bars.length === 0) return;
+  const returnCells = [
+    { label: "1D", val: snapshot.change_1d_pct },
+    { label: "5D", val: snapshot.change_5d_pct },
+    { label: "1M", val: snapshot.change_1m_pct },
+    { label: "3M", val: snapshot.change_3m_pct },
+    { label: "YTD", val: snapshot.change_ytd_pct },
+    { label: "1Y", val: snapshot.change_1y_pct },
+    { label: "5Y", val: snapshot.change_5y_pct },
+  ];
 
-    const init = async () => {
-      const LWC = await import("lightweight-charts");
-      if (chartInstance.current) {
-        chartInstance.current.remove();
-        chartInstance.current = null;
-      }
+  const rsiZone =
+    snapshot.rsi_14 == null
+      ? "—"
+      : snapshot.rsi_14 < 30
+      ? "Oversold"
+      : snapshot.rsi_14 > 70
+      ? "Overbought"
+      : "Neutral";
 
-      const chart = LWC.createChart(chartRef.current!, {
-        width: chartRef.current!.clientWidth,
-        height: 320,
-        layout: { background: { color: "#111118" }, textColor: "#8888AA" },
-        grid: { vertLines: { color: "#2A2A3A" }, horzLines: { color: "#2A2A3A" } },
-        crosshair: { mode: 1 },
-        rightPriceScale: { borderColor: "#2A2A3A" },
-        timeScale: { borderColor: "#2A2A3A", timeVisible: true },
-      });
+  const macdTrend =
+    snapshot.macd != null && snapshot.macd_signal != null
+      ? snapshot.macd > snapshot.macd_signal
+        ? "Bullish (Above Signal)"
+        : "Bearish (Below Signal)"
+      : "—";
 
-      // v4 API: addCandlestickSeries (not addSeries)
-      const cSeries = chart.addCandlestickSeries({
-        upColor: "#22C55E",
-        downColor: "#EF4444",
-        borderVisible: false,
-        wickUpColor: "#22C55E",
-        wickDownColor: "#EF4444",
-      });
-
-      cSeries.setData(bars);
-      chart.timeScale().fitContent();
-      chartInstance.current = chart;
-
-      const ro = new ResizeObserver(() => {
-        if (chartRef.current && chartInstance.current) {
-          chartInstance.current.resize(chartRef.current.clientWidth, 320);
-        }
-      });
-      ro.observe(chartRef.current!);
-      return () => ro.disconnect();
-    };
-
-    init();
-    return () => {
-      if (chartInstance.current) {
-        chartInstance.current.remove();
-        chartInstance.current = null;
-      }
-    };
-  }, [bars]);
-
-  const price = liveData?.price ?? snapshot?.price;
-  const ind = snapshot?.indicators;
-  const rsiColor = ind?.rsi_14 == null ? "text-text-secondary"
-    : ind.rsi_14 < 30 ? "text-accent-green"
-    : ind.rsi_14 > 70 ? "text-accent-red"
-    : "text-text-secondary";
+  const bbStatus =
+    snapshot.price != null && snapshot.bb_upper != null && snapshot.bb_lower != null
+      ? snapshot.price > snapshot.bb_upper
+        ? "Above Upper Band"
+        : snapshot.price < snapshot.bb_lower
+        ? "Below Lower Band"
+        : "Inside Bands"
+      : "—";
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-start justify-between">
-        <div>
-          <button onClick={() => router.back()} className="text-xs text-text-muted hover:text-text-secondary mb-2 flex items-center gap-1 transition-colors">
-            ← Back
-          </button>
-          <h1 className="text-xl font-bold">{sym}</h1>
-          <div className="flex items-center gap-3 mt-1">
-            {price != null && <span className="price text-2xl font-bold">${price.toFixed(2)}</span>}
-            {snapshot?.source && <span className="badge bg-surface-high text-text-muted text-2xs">via {snapshot.source}</span>}
-          </div>
-        </div>
-        <button
-          onClick={() => watchlistApi.add(sym).then(() => addToast({ message: `${sym} added`, type: "success" }))}
-          className="px-3 py-1.5 border border-border rounded text-sm text-text-secondary hover:text-text-primary hover:border-text-secondary transition-colors"
-        >
-          + Watchlist
-        </button>
-      </div>
-
-      <div className="grid grid-cols-1 xl:grid-cols-4 gap-6">
-        <div className="xl:col-span-3 space-y-3">
-          <div className="flex gap-1 bg-surface border border-border rounded p-1 w-fit">
-            {PERIODS.map((p) => (
-              <button key={p} onClick={() => setPeriod(p)}
-                className={clsx("px-3 py-1 text-xs rounded transition-colors",
-                  period === p ? "bg-surface-high text-text-primary" : "text-text-muted hover:text-text-secondary"
-                )}>
-                {p}
-              </button>
-            ))}
-          </div>
-          <div className="card p-0 overflow-hidden">
-            {bars.length === 0
-              ? <div className="h-80 flex items-center justify-center text-text-muted text-sm">Loading chart…</div>
-              : <div ref={chartRef} className="w-full" />
-            }
-          </div>
+    <div className="space-y-4">
+      {/* 1. Quote Header */}
+      <section className="panel p-3.5 sm:p-4 space-y-3">
+        <div className="flex items-center gap-1 text-[11px] text-muted flex-wrap">
+          <Link href="/" className="hover:text-ink">Markets</Link>
+          <ChevronRight className="w-3 h-3" />
+          {snapshot.sector && (
+            <>
+              <Link
+                href={`/screener?sector=${encodeURIComponent(snapshot.sector)}`}
+                className="hover:text-ink"
+              >
+                {snapshot.sector}
+              </Link>
+              <ChevronRight className="w-3 h-3" />
+            </>
+          )}
+          <span className="font-mono font-semibold text-ink">{snapshot.symbol}</span>
         </div>
 
-        <div className="space-y-3">
-          <div className="card">
-            <h3 className="text-xs font-semibold text-text-muted uppercase tracking-wider mb-3">Indicators</h3>
-            <div className="space-y-2.5">
-              <IndicatorRow label="RSI 14" value={ind?.rsi_14?.toFixed(1)} colorClass={rsiColor} />
-              <IndicatorRow label="MACD" value={ind?.macd?.toFixed(4)} />
-              <IndicatorRow label="BB Upper" value={ind?.bb_upper ? `$${ind.bb_upper.toFixed(2)}` : null} />
-              <IndicatorRow label="BB Lower" value={ind?.bb_lower ? `$${ind.bb_lower.toFixed(2)}` : null} />
-              <IndicatorRow label="Vol Z-score" value={ind?.volume_zscore ? `${ind.volume_zscore > 0 ? "+" : ""}${ind.volume_zscore.toFixed(2)}σ` : null}
-                colorClass={ind?.volume_zscore && Math.abs(ind.volume_zscore) > 2 ? "text-accent-amber" : undefined} />
-              <div className="divider my-2" />
-              <IndicatorRow label="52W High" value={ind?.week_52_high ? `$${ind.week_52_high.toFixed(2)}` : null} />
-              <IndicatorRow label="52W Low" value={ind?.week_52_low ? `$${ind.week_52_low.toFixed(2)}` : null} />
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="font-mono text-xl sm:text-2xl font-bold tracking-tight text-ink">
+                {snapshot.symbol}
+              </h1>
+              <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-surface-2 border border-border text-muted">
+                {snapshot.exchange} · {snapshot.asset_type}
+              </span>
+              {snapshot.is_nifty50 && (
+                <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-surface-2 border border-border text-ink">
+                  Nifty 50
+                </span>
+              )}
+              {snapshot.is_fno && (
+                <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-surface-2 border border-border text-muted">
+                  F&amp;O
+                </span>
+              )}
+            </div>
+            <p className="text-xs sm:text-sm text-muted mt-0.5">{snapshot.name}</p>
+
+            <div className="flex flex-wrap items-baseline gap-2.5 mt-2">
+              <span className="num text-2xl sm:text-3xl font-bold text-ink">
+                {formatPriceByAsset(snapshot.price, snapshot.symbol, snapshot.asset_type)}
+              </span>
+              <span
+                className="num text-xs sm:text-sm font-semibold px-2 py-0.5 rounded"
+                style={{
+                  color: isUp ? "var(--gain)" : "var(--loss)",
+                  backgroundColor: isUp ? "var(--gain-soft)" : "var(--loss-soft)",
+                }}
+              >
+                {changeAbs != null && `${changeAbs >= 0 ? "+" : ""}${changeAbs.toFixed(2)} (`}
+                {formatPct(snapshot.change_1d_pct)}
+                {changeAbs != null && ")"}
+              </span>
+              {snapshot.data_as_of && (
+                <span className="text-[11px] text-muted num">
+                  Data as of {formatIST(snapshot.data_as_of)}
+                </span>
+              )}
             </div>
           </div>
-        </div>
-      </div>
 
-      {localRule && (
-        <div className="card">
-          <h3 className="text-sm font-semibold mb-4">Alert Rules</h3>
-          <div className="grid grid-cols-2 md:grid-cols-3 gap-3 mb-4">
-            {ALERT_CONDITIONS.map(({ key, label }) => (
-              <label key={key} className="flex items-center gap-2 cursor-pointer group">
-                <input type="checkbox" checked={!!localRule[key as keyof AlertRule]}
-                  onChange={(e) => setLocalRule({ ...localRule, [key]: e.target.checked })}
-                  className="w-3.5 h-3.5 accent-accent-blue" />
-                <span className="text-xs text-text-secondary group-hover:text-text-primary transition-colors">{label}</span>
-              </label>
+          {/* Action Buttons */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => toggleSymbol(snapshot.symbol)}
+              className={clsx(
+                "inline-flex items-center gap-1.5 px-3 py-1.5 rounded border text-xs font-medium transition-colors",
+                isWatched
+                  ? "border-accent bg-surface-2 text-ink"
+                  : "border-border bg-bg text-ink hover:border-border-strong"
+              )}
+            >
+              <Star
+                className="w-3.5 h-3.5"
+                fill={isWatched ? "currentColor" : "none"}
+                style={isWatched ? { color: "#d97706" } : undefined}
+              />
+              {isWatched ? "Watchlisted" : "Watchlist"}
+            </button>
+            <Link
+              href={`/compare?symbols=${encodeURIComponent(`${snapshot.symbol},NIFTY50`)}`}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-border bg-bg hover:border-border-strong text-xs font-medium text-ink"
+            >
+              <GitCompareArrows className="w-3.5 h-3.5 text-muted" />
+              Compare
+            </Link>
+            <Link
+              href={`/backtest?symbol=${encodeURIComponent(snapshot.symbol)}`}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-border bg-bg hover:border-border-strong text-xs font-medium text-ink"
+            >
+              <LineChartIcon className="w-3.5 h-3.5 text-muted" />
+              Backtest
+            </Link>
+            <Link
+              href={`/alerts?symbol=${encodeURIComponent(snapshot.symbol)}`}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-border bg-bg hover:border-border-strong text-xs font-medium text-ink"
+            >
+              <Bell className="w-3.5 h-3.5 text-muted" />
+              Set Alert
+            </Link>
+          </div>
+        </div>
+      </section>
+
+      {/* 2. Interactive Chart */}
+      <QuoteChart
+        data={barsData}
+        isLoading={barsLoading}
+        range={range}
+        onRangeChange={setRange}
+        symbol={snapshot.symbol}
+      />
+
+      {/* 3. Trailing Returns Strip */}
+      <section className="grid grid-cols-4 sm:grid-cols-7 gap-2">
+        {returnCells.map((c) => {
+          const pos = (c.val ?? 0) >= 0;
+          return (
+            <div key={c.label} className="panel p-2.5 text-center">
+              <div className="text-[10px] font-mono uppercase text-muted">{c.label}</div>
+              <div
+                className="num text-xs sm:text-sm font-semibold mt-0.5"
+                style={{
+                  color:
+                    c.val == null ? "var(--muted)" : pos ? "var(--gain)" : "var(--loss)",
+                }}
+              >
+                {formatPct(c.val)}
+              </div>
+            </div>
+          );
+        })}
+      </section>
+
+      {/* 4. Detail Sections: Key Metrics + Technical & MTF */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Key Metrics & 52W Range */}
+        <div className="panel p-4 space-y-4">
+          <h2 className="text-sm font-semibold text-ink border-b border-border pb-2">
+            Key Metrics &amp; 52-Week Range
+          </h2>
+
+          {snapshot.week_52_low != null && snapshot.week_52_high != null && (
+            <div className="space-y-1.5 bg-surface-2/60 p-3 rounded border border-border/60">
+              <div className="flex items-center justify-between text-xs">
+                <span className="num text-muted">
+                  52W Low <strong className="text-ink">{formatINR(snapshot.week_52_low)}</strong>
+                </span>
+                <span className="num text-[11px] font-semibold text-accent">
+                  {snapshot.range_52w_pos != null ? `${snapshot.range_52w_pos.toFixed(1)}% of range` : ""}
+                </span>
+                <span className="num text-muted">
+                  52W High <strong className="text-ink">{formatINR(snapshot.week_52_high)}</strong>
+                </span>
+              </div>
+              <div className="relative h-2 bg-bg border border-border rounded-sm">
+                <div
+                  className="h-full bg-accent/35"
+                  style={{ width: `${Math.min(100, Math.max(0, snapshot.range_52w_pos ?? 0))}%` }}
+                />
+                {snapshot.range_52w_pos != null && (
+                  <div
+                    className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-3.5 rounded-sm bg-ink"
+                    style={{ left: `${Math.min(100, Math.max(0, snapshot.range_52w_pos))}%` }}
+                  />
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-2.5 text-xs">
+            {[
+              { label: "Open", val: formatPriceByAsset(snapshot.open, snapshot.symbol, snapshot.asset_type) },
+              { label: "Prev Close", val: formatPriceByAsset(snapshot.prev_close, snapshot.symbol, snapshot.asset_type) },
+              { label: "Day Range", val: `${formatPlainNumber(snapshot.low)} – ${formatPlainNumber(snapshot.high)}` },
+              { label: "Volume", val: snapshot.volume != null ? snapshot.volume.toLocaleString("en-IN") : "—" },
+              { label: "30D Avg Vol", val: snapshot.avg_vol_30d != null ? snapshot.avg_vol_30d.toLocaleString("en-IN") : "—" },
+              { label: "Rel Volume", val: formatRelVol(snapshot.rel_volume) },
+              { label: "Turnover", val: formatCr(snapshot.turnover_cr) },
+              { label: "Market Cap", val: formatCr(snapshot.market_cap_cr) },
+              { label: "P/E Ratio", val: snapshot.pe_ratio != null ? `${snapshot.pe_ratio.toFixed(2)}x` : "—" },
+              { label: "P/B Ratio", val: snapshot.pb_ratio != null ? `${snapshot.pb_ratio.toFixed(2)}x` : "—" },
+              { label: "Div Yield", val: snapshot.div_yield != null ? `${snapshot.div_yield.toFixed(2)}%` : "—" },
+              { label: "ISIN", val: snapshot.isin || "—" },
+            ].map((m) => (
+              <div key={m.label} className="border-b border-border/50 pb-1.5">
+                <div className="text-[10px] text-muted">{m.label}</div>
+                <div className="num font-medium text-ink truncate">{m.val}</div>
+              </div>
             ))}
           </div>
-          <div className="flex items-center gap-3">
-            <span className="text-xs text-text-muted">Trigger when</span>
-            <select value={localRule.composite_mode}
-              onChange={(e) => setLocalRule({ ...localRule, composite_mode: e.target.value as "ANY" | "ALL" })}
-              className="bg-surface-high border border-border rounded px-2 py-1 text-xs text-text-secondary outline-none">
-              <option value="ANY">ANY condition met</option>
-              <option value="ALL">ALL conditions met</option>
-            </select>
-            <button onClick={() => saveRuleMutation.mutate(localRule)} disabled={saveRuleMutation.isPending}
-              className="ml-auto px-4 py-1.5 bg-accent-blue text-white text-xs rounded hover:bg-accent-blue/90 transition-colors disabled:opacity-50">
-              {saveRuleMutation.isPending ? "Saving…" : "Save Rules"}
-            </button>
-          </div>
         </div>
-      )}
-    </div>
-  );
-}
 
-const ALERT_CONDITIONS = [
-  { key: "rsi_oversold", label: "RSI Oversold (< 30)" },
-  { key: "rsi_overbought", label: "RSI Overbought (> 70)" },
-  { key: "volume_spike", label: "Volume Spike (> 2σ)" },
-  { key: "macd_cross", label: "MACD Crossover" },
-  { key: "bb_breakout", label: "BB Breakout" },
-  { key: "week_52_hl", label: "Near 52W High/Low" },
-];
+        {/* Right: Technical Pulse + MTF Margin Card */}
+        <div className="space-y-4">
+          <div className="panel p-4 space-y-3">
+            <h2 className="text-sm font-semibold text-ink border-b border-border pb-2">
+              Technical Pulse
+            </h2>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="p-2.5 rounded border border-border bg-bg">
+                <div className="text-[10px] text-muted">RSI (14)</div>
+                <div className="flex items-center justify-between mt-0.5">
+                  <span className="num text-base font-semibold text-ink">
+                    {snapshot.rsi_14 != null ? snapshot.rsi_14.toFixed(1) : "—"}
+                  </span>
+                  <span
+                    className="text-[10px] font-medium px-1.5 py-0.5 rounded"
+                    style={{
+                      color:
+                        rsiZone === "Oversold"
+                          ? "var(--gain)"
+                          : rsiZone === "Overbought"
+                          ? "var(--loss)"
+                          : "var(--muted)",
+                      backgroundColor: "var(--surface-2)",
+                    }}
+                  >
+                    {rsiZone}
+                  </span>
+                </div>
+              </div>
 
-function IndicatorRow({ label, value, colorClass }: { label: string; value: string | null | undefined; colorClass?: string }) {
-  return (
-    <div className="flex items-center justify-between">
-      <span className="text-xs text-text-muted">{label}</span>
-      <span className={clsx("price text-xs font-medium", colorClass ?? "text-text-primary")}>{value ?? "—"}</span>
+              <div className="p-2.5 rounded border border-border bg-bg">
+                <div className="text-[10px] text-muted">Volume Z-Score</div>
+                <div className="num text-base font-semibold text-ink mt-0.5">
+                  {snapshot.volume_zscore != null
+                    ? `${snapshot.volume_zscore > 0 ? "+" : ""}${snapshot.volume_zscore.toFixed(2)}σ`
+                    : "—"}
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded border border-border bg-bg">
+                <div className="text-[10px] text-muted">MACD Trend</div>
+                <div className="text-xs font-medium text-ink mt-0.5">{macdTrend}</div>
+                <div className="num text-[10px] text-muted mt-0.5">
+                  {snapshot.macd != null ? `${snapshot.macd.toFixed(2)} / ${snapshot.macd_signal?.toFixed(2) ?? "—"}` : "—"}
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded border border-border bg-bg">
+                <div className="text-[10px] text-muted">Bollinger Position</div>
+                <div className="text-xs font-medium text-ink mt-0.5">{bbStatus}</div>
+                <div className="num text-[10px] text-muted mt-0.5">
+                  {snapshot.bb_lower != null ? `${formatPlainNumber(snapshot.bb_lower)} – ${formatPlainNumber(snapshot.bb_upper)}` : "—"}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {snapshot.mtf && (
+            <div className="panel p-4 space-y-3">
+              <div className="flex items-center justify-between border-b border-border pb-2">
+                <div className="flex items-center gap-1.5">
+                  <Flame className="w-4 h-4 text-accent" />
+                  <h2 className="text-sm font-semibold text-ink">
+                    NSE MTF Margin Book · {snapshot.mtf.trade_date}
+                  </h2>
+                </div>
+                <Link href="/mtf" className="text-xs text-accent hover:underline">
+                  Full MTF →
+                </Link>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+                <div>
+                  <div className="text-[10px] text-muted">MTF Book</div>
+                  <div className="num font-semibold text-ink">{formatCr(snapshot.mtf.mtf_book_cr)}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-muted">1D Change</div>
+                  <div
+                    className="num font-semibold"
+                    style={{
+                      color:
+                        (snapshot.mtf.change_1d_cr ?? 0) >= 0 ? "var(--gain)" : "var(--loss)",
+                    }}
+                  >
+                    {snapshot.mtf.change_1d_cr != null
+                      ? `${snapshot.mtf.change_1d_cr >= 0 ? "+" : ""}${formatCr(snapshot.mtf.change_1d_cr)} (${formatPct(snapshot.mtf.change_1d_pct)})`
+                      : "—"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-muted">20D Z-Score</div>
+                  <div className="num font-semibold text-ink">
+                    {snapshot.mtf.zscore_20d != null
+                      ? `${snapshot.mtf.zscore_20d > 0 ? "+" : ""}${snapshot.mtf.zscore_20d.toFixed(2)}σ`
+                      : "—"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-muted">% of Market Cap</div>
+                  <div className="num font-semibold text-ink">
+                    {snapshot.mtf.pct_of_mcap != null ? `${snapshot.mtf.pct_of_mcap.toFixed(3)}%` : "—"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-muted">Days to Cover</div>
+                  <div className="num font-semibold text-ink">
+                    {snapshot.mtf.days_to_cover != null ? `${snapshot.mtf.days_to_cover.toFixed(2)}d` : "—"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-muted">Crowding Score</div>
+                  <div className="num font-semibold text-ink">
+                    {snapshot.mtf.crowding_score != null ? `${snapshot.mtf.crowding_score.toFixed(1)} / 100` : "—"}
+                  </div>
+                </div>
+              </div>
+
+              {snapshot.mtf.crowding_score != null && (
+                <div className="h-2 w-full bg-surface-2 rounded-sm overflow-hidden border border-border/60">
+                  <div
+                    className="h-full"
+                    style={{
+                      width: `${Math.min(100, Math.max(0, snapshot.mtf.crowding_score))}%`,
+                      backgroundColor:
+                        snapshot.mtf.crowding_score >= 75 ? "var(--loss)" : "var(--accent)",
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </section>
     </div>
   );
 }
