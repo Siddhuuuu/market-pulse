@@ -1,0 +1,112 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --bg: #0a0a0f;
+    --surface: #111118;
+    --surface-high: #1a1a24;
+    --border: #2a2a3a;
+    --text-primary: #f0f0ff;
+    --text-secondary: #8888aa;
+    --text-muted: #55557a;
+    --accent-blue: #3b82f6;
+    --accent-green: #22c55e;
+    --accent-red: #ef4444;
+    --accent-amber: #f59e0b;
+    --accent-purple: #a855f7;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html,
+  body {
+    height: 100%;
+    background-color: var(--bg);
+    color: var(--text-primary);
+    font-family: "Inter", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Scrollbar */
+  ::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--surface);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--border);
+    border-radius: 2px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--text-muted);
+  }
+}
+
+@layer components {
+  /* Mono numbers — prices never shift width */
+  .price {
+    font-family: "JetBrains Mono", monospace;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum";
+  }
+
+  /* Card */
+  .card {
+    @apply bg-surface border border-border rounded p-4;
+  }
+
+  /* Hairline divider */
+  .divider {
+    @apply border-t border-border;
+  }
+
+  /* Pill badge */
+  .badge {
+    @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-sm text-2xs font-medium;
+  }
+
+  /* Flash animations for price updates */
+  .flash-up {
+    animation: flash-green 250ms ease-out forwards;
+  }
+  .flash-down {
+    animation: flash-red 250ms ease-out forwards;
+  }
+
+  @keyframes flash-green {
+    0% { background-color: rgba(34, 197, 94, 0.25); }
+    100% { background-color: transparent; }
+  }
+  @keyframes flash-red {
+    0% { background-color: rgba(239, 68, 68, 0.25); }
+    100% { background-color: transparent; }
+  }
+
+  /* Alert slide-in */
+  .alert-slide-in {
+    animation: slide-in 300ms ease-out forwards;
+  }
+  @keyframes slide-in {
+    0% { transform: translateY(-12px); opacity: 0; }
+    100% { transform: translateY(0); opacity: 1; }
+  }
+
+  /* Skeleton pulse */
+  .skeleton {
+    @apply bg-surface-high animate-pulse rounded;
+  }
+
+  /* Focus ring */
+  *:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
+  }
+}
