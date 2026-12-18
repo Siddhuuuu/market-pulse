@@ -2,7 +2,7 @@
 
 MarketPulse India is a full-stack NSE/BSE market intelligence, margin leverage (MTF) analytics, technical alerting, and NIFTY 50-benchmarked quantitative backtesting platform built with FastAPI, Next.js 14, PostgreSQL 16, Redis 7, and Celery.
 
-The platform separates high-frequency market analytics onto precomputed indexed snapshots and Redis caches while supporting guest-first browser workflows, real-time Server-Sent Events (SSE) streaming, Telegram notifications, and containerized or serverless deployment.
+The platform separates high-frequency market analytics onto precomputed indexed snapshots and Redis caches while supporting guest-first browser workflows, real-time Server-Sent Events (SSE) streaming, and containerized or serverless deployment.
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?style=flat-square&logo=fastapi&logoColor=white)
@@ -12,7 +12,8 @@ The platform separates high-frequency market analytics onto precomputed indexed 
 ![Celery](https://img.shields.io/badge/Celery-5.4-37814A?style=flat-square&logo=celery&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
 
-> **Live Demo:** _Add Vercel URL after deployment_ · **Interactive API Docs:** `/docs` (OpenAPI / Swagger)
+> **Live Demo:** -  https://market-pulse-siddhuuuu.vercel.app/
+
 
 ---
 
