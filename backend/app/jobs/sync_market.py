@@ -1,17 +1,19 @@
 """
 Standalone market synchronization engine for MarketPulse India.
 Runs identically inside local Docker and GitHub Actions Cron:
-    python -m app.jobs.sync_market --mode <seed|intraday|eod|mtf> [--limit N]
+    python -m app.jobs.sync_market --mode <seed|intraday|eod|mtf|fundamentals> [--limit N] [--only-missing]
 """
 import argparse
 import asyncio
+import bisect
 import csv
 import io
 import math
+import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, date, timedelta, timezone
 from typing import Any, Optional
+from urllib.parse import quote as url_quote
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -19,7 +21,7 @@ import numpy as np
 import pandas as pd
 import structlog
 import yfinance as yf
-from sqlalchemy import select, desc, delete
+from sqlalchemy import select, desc, delete, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -44,6 +46,15 @@ NSE_HEADERS = {
     "Accept": "*/*",
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": "https://www.nseindia.com/",
+}
+
+YAHOO_QUOTE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json,text/html,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 
@@ -167,8 +178,10 @@ async def _fetch_chart_fallback_batch(
     return {sym: df for sym, df in zip(yf_symbols, dfs) if not df.empty}
 
 
-def _fetch_fundamentals_one(yf_symbol: str, asset_type: str) -> tuple[dict[str, Optional[float]], bool]:
-    """Fetch valuation fundamentals for equities or AUM for ETFs via yfinance. Returns (data, rate_limited)."""
+def _parse_yahoo_quote_fundamentals(
+    q: dict[str, Any], asset_type: str, exchange: str
+) -> dict[str, Optional[float]]:
+    """Extract normalized valuation fundamentals from one Yahoo v7 quote object."""
     out: dict[str, Optional[float]] = {
         "market_cap_cr": None,
         "pe_ratio": None,
@@ -176,30 +189,333 @@ def _fetch_fundamentals_one(yf_symbol: str, asset_type: str) -> tuple[dict[str, 
         "div_yield": None,
         "aum_cr": None,
     }
-    try:
-        ticker = yf.Ticker(yf_symbol)
-        info = ticker.info or {}
-        if asset_type == "EQUITY":
-            mcap = _safe_float(info.get("marketCap"))
-            if mcap:
+    currency = (q.get("currency") or "INR").upper()
+    if asset_type == "EQUITY":
+        if exchange in ("NSE", "BSE") and currency == "INR":
+            mcap = _safe_float(q.get("marketCap"))
+            if not mcap or mcap <= 0:
+                shares = _safe_float(q.get("sharesOutstanding"))
+                px = _safe_float(q.get("regularMarketPrice"))
+                if shares and shares > 0 and px and px > 0:
+                    mcap = shares * px
+            if mcap and mcap > 0:
                 out["market_cap_cr"] = round(mcap / 1e7, 2)
-            out["pe_ratio"] = _safe_float(info.get("trailingPE"), 2)
-            out["pb_ratio"] = _safe_float(info.get("priceToBook"), 2)
-            dy = _safe_float(info.get("trailingAnnualDividendYield"))
-            if dy is not None:
-                out["div_yield"] = round(dy * 100, 2)
+
+        pe = _safe_float(q.get("trailingPE"))
+        if pe is None or pe <= 0:
+            pe = _safe_float(q.get("forwardPE"))
+        if pe is not None and 0 < pe <= 2000:
+            out["pe_ratio"] = round(pe, 2)
+
+        pb = _safe_float(q.get("priceToBook"))
+        if pb is not None and pb > 0:
+            out["pb_ratio"] = round(pb, 2)
+
+        # Yahoo v7 quote `dividendYield` is already in percentage points (e.g. 1.48 == 1.48%)
+        div_pct = _safe_float(q.get("dividendYield"))
+        if div_pct is not None and 0 < div_pct < 100:
+            out["div_yield"] = round(div_pct, 2)
+        else:
+            # Fallback to `trailingAnnualDividendYield` (decimal ratio, e.g. 0.0258 == 2.58%)
+            tdy = _safe_float(q.get("trailingAnnualDividendYield"))
+            if tdy is not None and tdy > 0:
+                out["div_yield"] = round(tdy * 100.0, 2) if tdy < 1 else round(tdy, 2)
+    elif asset_type == "ETF":
+        assets = _safe_float(q.get("netAssets")) or _safe_float(q.get("totalAssets"))
+        if assets and assets > 0 and currency == "INR":
+            out["aum_cr"] = round(assets / 1e7, 2)
+    return out
+
+
+async def _get_yahoo_crumb(client: httpx.AsyncClient) -> str:
+    try:
+        await client.get("https://fc.yahoo.com")
+    except Exception:
+        pass
+    resp = await client.get("https://query1.finance.yahoo.com/v1/test/getcrumb")
+    if resp.status_code == 200:
+        return resp.text.strip()
+    return ""
+
+
+async def _fetch_yahoo_quote_batch(
+    targets: list[dict[str, Any]], chunk_size: int = 45
+) -> dict[str, dict[str, Optional[float]]]:
+    """Tier 1: Fetch fundamentals in 45-symbol chunks via crumb-authenticated Yahoo v7 quote."""
+    if not targets:
+        return {}
+    by_yf = {t["yf_symbol"]: t for t in targets}
+    results: dict[str, dict[str, Optional[float]]] = {}
+
+    async with httpx.AsyncClient(headers=YAHOO_QUOTE_HEADERS, follow_redirects=True, timeout=20.0) as client:
+        crumb = await _get_yahoo_crumb(client)
+        if not crumb:
+            logger.warning("fundamentals.yahoo_crumb_unavailable")
+            return results
+
+        yf_syms = list(by_yf.keys())
+        for i in range(0, len(yf_syms), chunk_size):
+            chunk = yf_syms[i:i + chunk_size]
+            try:
+                resp = await client.get(
+                    "https://query1.finance.yahoo.com/v7/finance/quote",
+                    params={"symbols": ",".join(chunk), "crumb": crumb},
+                )
+                if resp.status_code in (401, 403):
+                    crumb = await _get_yahoo_crumb(client)
+                    if crumb:
+                        resp = await client.get(
+                            "https://query1.finance.yahoo.com/v7/finance/quote",
+                            params={"symbols": ",".join(chunk), "crumb": crumb},
+                        )
+                if resp.status_code != 200:
+                    logger.warning("fundamentals.yahoo_chunk_failed", chunk_start=i, status=resp.status_code)
+                    continue
+                quotes = ((resp.json().get("quoteResponse") or {}).get("result")) or []
+                for q in quotes:
+                    yfs = q.get("symbol")
+                    inst = by_yf.get(yfs)
+                    if inst:
+                        results[inst["symbol"]] = _parse_yahoo_quote_fundamentals(
+                            q, inst["asset_type"], inst["exchange"]
+                        )
+            except Exception as e:
+                logger.warning("fundamentals.yahoo_chunk_error", chunk_start=i, error=str(e))
+            if i + chunk_size < len(yf_syms):
+                await asyncio.sleep(0.4)
+    return results
+
+
+async def _fetch_nse_quote_fallback(
+    missing_targets: list[dict[str, Any]],
+) -> dict[str, dict[str, Optional[float]]]:
+    """Tier 2: Official NSE quote-equity API fallback for equities missing market_cap_cr or pe_ratio."""
+    nse_equities = [t for t in missing_targets if t["asset_type"] == "EQUITY" and t["exchange"] == "NSE"]
+    if not nse_equities:
+        return {}
+
+    results: dict[str, dict[str, Optional[float]]] = {}
+    client = await _create_nse_client()
+    sem = asyncio.Semaphore(3)
+    lock = asyncio.Lock()
+    state = {"blocked_streak": 0, "refreshed": False, "aborted": False}
+
+    async def fetch_one(inst: dict[str, Any]):
+        if state["aborted"]:
+            return
+        sym = inst["symbol"]
+        url = f"https://www.nseindia.com/api/quote-equity?symbol={url_quote(sym)}"
+        async with sem:
+            if state["aborted"]:
+                return
+            try:
+                await asyncio.sleep(0.25)
+                resp = await client.get(url)
+                if resp.status_code in (401, 403):
+                    async with lock:
+                        if not state["refreshed"]:
+                            state["refreshed"] = True
+                            try:
+                                await client.get("https://www.nseindia.com")
+                            except Exception:
+                                pass
+                            resp = await client.get(url)
+                if resp.status_code in (401, 403):
+                    async with lock:
+                        state["blocked_streak"] += 1
+                        if state["blocked_streak"] >= 3 and not state["aborted"]:
+                            state["aborted"] = True
+                            logger.warning("fundamentals.nse_blocked", status=resp.status_code)
+                    return
+                if resp.status_code != 200:
+                    return
+
+                async with lock:
+                    state["blocked_streak"] = 0
+
+                payload = resp.json() or {}
+                sec_info = payload.get("securityInfo") or {}
+                price_info = payload.get("priceInfo") or {}
+                metadata = payload.get("metadata") or {}
+
+                issued = _safe_float(sec_info.get("issuedSize"))
+                last_px = _safe_float(price_info.get("lastPrice")) or _safe_float(price_info.get("close"))
+                mcap_cr = round((issued * last_px) / 1e7, 2) if issued and issued > 0 and last_px and last_px > 0 else None
+
+                pe = _safe_float(metadata.get("pdSymbolPe"))
+                pe_val = round(pe, 2) if pe is not None and 0 < pe <= 2000 else None
+
+                if mcap_cr is not None or pe_val is not None:
+                    results[sym] = {"market_cap_cr": mcap_cr, "pe_ratio": pe_val}
+            except Exception:
+                return
+
+    try:
+        await asyncio.gather(*(fetch_one(t) for t in nse_equities))
+    finally:
+        await client.aclose()
+    return results
+
+
+def _fetch_fast_info_mcap_sync(yf_symbol: str) -> Optional[float]:
+    try:
+        fi = yf.Ticker(yf_symbol).fast_info
+        mcap = _safe_float(fi.get("market_cap")) if hasattr(fi, "get") else _safe_float(getattr(fi, "market_cap", None))
+        if mcap and mcap > 0:
+            return round(mcap / 1e7, 2)
+    except Exception:
+        pass
+    return None
+
+
+async def _fetch_fast_info_fallback(
+    missing_targets: list[dict[str, Any]], max_calls: int = 50
+) -> dict[str, dict[str, Optional[float]]]:
+    """Tier 3: Gentle yfinance fast_info market_cap fallback for remaining equity stragglers."""
+    equities = [t for t in missing_targets if t["asset_type"] == "EQUITY" and t["exchange"] in ("NSE", "BSE")][:max_calls]
+    results: dict[str, dict[str, Optional[float]]] = {}
+    for inst in equities:
+        mcap_cr = await asyncio.to_thread(_fetch_fast_info_mcap_sync, inst["yf_symbol"])
+        if mcap_cr is not None:
+            results[inst["symbol"]] = {"market_cap_cr": mcap_cr}
+        await asyncio.sleep(0.15)
+    return results
+
+
+async def _fetch_fundamentals_3tier(
+    targets: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Optional[float]]], dict[str, int]]:
+    """Run 3-tier fundamentals collection: Yahoo v7 batch -> NSE quote API -> yfinance fast_info."""
+    merged: dict[str, dict[str, Optional[float]]] = {}
+    stats = {"tier1_hits": 0, "tier2_hits": 0, "tier3_hits": 0}
+
+    t1 = await _fetch_yahoo_quote_batch(targets, chunk_size=45)
+    for sym, vals in t1.items():
+        merged[sym] = dict(vals)
+        if any(v is not None for v in vals.values()):
+            stats["tier1_hits"] += 1
+
+    def needs_tier2(sym: str, asset_type: str) -> bool:
+        if asset_type != "EQUITY":
+            return False
+        cur = merged.get(sym) or {}
+        return cur.get("market_cap_cr") is None or cur.get("pe_ratio") is None
+
+    tier2_targets = [t for t in targets if needs_tier2(t["symbol"], t["asset_type"])]
+    if tier2_targets:
+        t2 = await _fetch_nse_quote_fallback(tier2_targets)
+        for sym, vals in t2.items():
+            cur = merged.setdefault(sym, {})
+            updated = False
+            for k, v in vals.items():
+                if v is not None and cur.get(k) is None:
+                    cur[k] = v
+                    updated = True
+            if updated:
+                stats["tier2_hits"] += 1
+
+    tier3_targets = [
+        t for t in targets
+        if t["asset_type"] == "EQUITY" and (merged.get(t["symbol"]) or {}).get("market_cap_cr") is None
+    ]
+    if tier3_targets:
+        t3 = await _fetch_fast_info_fallback(tier3_targets, max_calls=50)
+        for sym, vals in t3.items():
+            cur = merged.setdefault(sym, {})
+            if vals.get("market_cap_cr") is not None and cur.get("market_cap_cr") is None:
+                cur["market_cap_cr"] = vals["market_cap_cr"]
+                stats["tier3_hits"] += 1
+
+    return merged, stats
+
+
+async def _recompute_mtf_metrics(session: AsyncSession) -> int:
+    """Recompute pct_of_mcap, days_to_cover fallback, and crowding_score across all MTF dates."""
+    snap_res = await session.execute(
+        select(MarketSnapshot.symbol, MarketSnapshot.market_cap_cr, MarketSnapshot.turnover_cr)
+    )
+    snap_map = {sym: (mcap, turn) for sym, mcap, turn in snap_res.all()}
+
+    dates_res = await session.execute(
+        select(MTFStockDaily.trade_date).distinct().order_by(MTFStockDaily.trade_date)
+    )
+    trade_dates = [r[0] for r in dates_res.all()]
+    if not trade_dates:
+        return 0
+
+    def pct_ranks(vals: list[Optional[float]]) -> list[Optional[float]]:
+        valid = sorted(v for v in vals if v is not None)
+        if not valid:
+            return [None] * len(vals)
+        n = len(valid)
+        return [
+            (bisect.bisect_left(valid, v) / max(n - 1, 1) * 100.0) if v is not None else None
+            for v in vals
+        ]
+
+    total_updated = 0
+    for td in trade_dates:
+        rows_res = await session.execute(select(MTFStockDaily).where(MTFStockDaily.trade_date == td))
+        day_rows = rows_res.scalars().all()
+        if not day_rows:
+            continue
+
+        updates: list[dict[str, Any]] = []
+        for row in day_rows:
+            mcap_cr, turnover_cr = snap_map.get(row.symbol, (None, None))
+            pct_mcap = (
+                round(float(row.mtf_book_cr) / float(mcap_cr) * 100.0, 3)
+                if mcap_cr and mcap_cr > 0
+                else row.pct_of_mcap
+            )
+            dtc = (
+                row.days_to_cover
+                if row.days_to_cover is not None
+                else (
+                    round(float(row.mtf_book_cr) / float(turnover_cr), 2)
+                    if turnover_cr and turnover_cr > 0
+                    else None
+                )
+            )
+            updates.append({
+                "symbol": row.symbol,
+                "trade_date": td,
+                "mtf_book_cr": row.mtf_book_cr,
+                "pct_of_mcap": pct_mcap,
+                "days_to_cover": dtc,
+                "crowding_score": 0.0,
+            })
+
+        r_mcap = pct_ranks([u["pct_of_mcap"] for u in updates])
+        r_dtc = pct_ranks([u["days_to_cover"] for u in updates])
+        for idx, u in enumerate(updates):
+            rm = r_mcap[idx]
+            rd = r_dtc[idx]
+            if rm is not None and rd is not None:
+                u["crowding_score"] = round(0.5 * rm + 0.5 * rd, 1)
+            elif rm is not None:
+                u["crowding_score"] = round(rm, 1)
+            elif rd is not None:
+                u["crowding_score"] = round(rd, 1)
             else:
-                dy_pct = _safe_float(info.get("dividendYield"))
-                if dy_pct is not None:
-                    out["div_yield"] = round(dy_pct if dy_pct > 0.25 else dy_pct * 100, 2)
-        elif asset_type == "ETF":
-            total_assets = _safe_float(info.get("totalAssets"))
-            if total_assets:
-                out["aum_cr"] = round(total_assets / 1e7, 2)
-        return out, False
-    except Exception as e:
-        is_rl = "RateLimit" in type(e).__name__ or "Too Many Requests" in str(e)
-        return out, is_rl
+                u["crowding_score"] = 0.0
+
+        for i in range(0, len(updates), 500):
+            batch = updates[i:i + 500]
+            stmt = pg_insert(MTFStockDaily).values(batch)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[MTFStockDaily.symbol, MTFStockDaily.trade_date],
+                set_={
+                    "pct_of_mcap": stmt.excluded.pct_of_mcap,
+                    "days_to_cover": stmt.excluded.days_to_cover,
+                    "crowding_score": stmt.excluded.crowding_score,
+                },
+            )
+            await session.execute(stmt)
+        total_updated += len(updates)
+
+    await session.commit()
+    return total_updated
 
 
 def _canonical_daily_ts(ts_idx: Any) -> datetime:
@@ -431,10 +747,12 @@ async def _invalidate_market_cache():
     try:
         redis = await get_redis()
         keys = []
-        async for key in redis.scan_iter("cache:markets:*"):
-            keys.append(key)
+        for pattern in ("cache:markets:*", "markets:*"):
+            async for key in redis.scan_iter(pattern):
+                keys.append(key)
         if keys:
             await redis.delete(*keys)
+            logger.info("cache.invalidated", keys_deleted=len(keys))
     except Exception as e:
         logger.warning("cache.invalidate_failed", error=str(e))
     finally:
@@ -545,57 +863,9 @@ async def run_seed(session_factory: async_sessionmaker[AsyncSession], limit: Opt
         if i + chunk_size < len(targets):
             await asyncio.sleep(1.5)
 
-    # Gentle fundamentals backfill AFTER all OHLCV + technical snapshots are committed
-    need_fund = [
-        t for t in targets
-        if t["asset_type"] in ("EQUITY", "ETF")
-        and (
-            t["symbol"] not in existing_snaps
-            or (t["asset_type"] == "EQUITY" and existing_snaps[t["symbol"]].market_cap_cr is None)
-        )
-    ]
-    if need_fund:
-        logger.info("sync.fundamentals_start", count=len(need_fund))
-        from sqlalchemy import update
-        updated_fund = 0
-        rate_limit_streak = 0
-        for idx, inst in enumerate(need_fund):
-            fund, is_rl = await asyncio.to_thread(_fetch_fundamentals_one, inst["yf_symbol"], inst["asset_type"])
-            if is_rl:
-                rate_limit_streak += 1
-                if rate_limit_streak >= 3:
-                    logger.warning("sync.fundamentals_rate_limited", completed=updated_fund, remaining=len(need_fund) - idx)
-                    break
-                await asyncio.sleep(5)
-                continue
-            rate_limit_streak = 0
+    # Batch 3-tier fundamentals backfill AFTER all OHLCV + technical snapshots are committed
+    await run_fundamentals(session_factory, limit=limit, only_missing=False)
 
-            async with session_factory() as db:
-                if inst["asset_type"] == "EQUITY" and any(fund.get(k) is not None for k in ("market_cap_cr", "pe_ratio", "pb_ratio", "div_yield")):
-                    await db.execute(
-                        update(MarketSnapshot)
-                        .where(MarketSnapshot.symbol == inst["symbol"])
-                        .values(
-                            market_cap_cr=fund["market_cap_cr"],
-                            pe_ratio=fund["pe_ratio"],
-                            pb_ratio=fund["pb_ratio"],
-                            div_yield=fund["div_yield"],
-                        )
-                    )
-                    await db.commit()
-                    updated_fund += 1
-                elif inst["asset_type"] == "ETF" and fund.get("aum_cr") is not None:
-                    await db.execute(
-                        update(Instrument).where(Instrument.symbol == inst["symbol"]).values(aum_cr=fund["aum_cr"])
-                    )
-                    await db.commit()
-                    updated_fund += 1
-
-            if (idx + 1) % 10 == 0:
-                await asyncio.sleep(0.5)
-        logger.info("sync.fundamentals_done", updated=updated_fund)
-
-    await _invalidate_market_cache()
     logger.info(
         "sync.seed_complete",
         instruments=len(universe),
@@ -603,6 +873,98 @@ async def run_seed(session_factory: async_sessionmaker[AsyncSession], limit: Opt
         snapshots=len(all_snapshots),
         skipped_count=len(skipped_symbols),
         skipped_symbols=skipped_symbols[:20],
+    )
+
+
+async def run_fundamentals(
+    session_factory: async_sessionmaker[AsyncSession],
+    limit: Optional[int] = None,
+    only_missing: bool = False,
+):
+    """Populate Market Cap, P/E, P/B, Div Yield (and ETF AUM) via 3-tier batch pipeline, then recompute MTF metrics."""
+    t0 = time.monotonic()
+    async with session_factory() as db:
+        res = await db.execute(
+            select(Instrument, MarketSnapshot)
+            .outerjoin(MarketSnapshot, MarketSnapshot.symbol == Instrument.symbol)
+            .where(Instrument.active == True, Instrument.asset_type.in_(("EQUITY", "ETF")))
+        )
+        rows = res.all()
+
+    targets: list[dict[str, Any]] = []
+    snap_symbols: set[str] = set()
+    for inst, snap in rows:
+        if snap is not None:
+            snap_symbols.add(inst.symbol)
+        if only_missing and inst.asset_type == "EQUITY":
+            if snap is not None and snap.market_cap_cr is not None and snap.pe_ratio is not None:
+                continue
+        elif only_missing and inst.asset_type == "ETF":
+            if inst.aum_cr is not None:
+                continue
+        targets.append({
+            "symbol": inst.symbol,
+            "yf_symbol": inst.yf_symbol,
+            "asset_type": inst.asset_type,
+            "exchange": inst.exchange,
+            "is_nifty50": inst.is_nifty50,
+        })
+
+    targets = _prioritize_instruments(targets, limit)
+    if not targets:
+        logger.info("fundamentals.nothing_to_update", only_missing=only_missing)
+        return
+
+    logger.info("fundamentals.start", targets=len(targets), only_missing=only_missing)
+    fetched, tier_stats = await _fetch_fundamentals_3tier(targets)
+
+    now = datetime.now(timezone.utc)
+    snapshots_updated = 0
+    etf_aum_updated = 0
+
+    async with session_factory() as db:
+        for inst in targets:
+            sym = inst["symbol"]
+            vals = fetched.get(sym)
+            if not vals:
+                continue
+
+            if inst["asset_type"] == "EQUITY" and sym in snap_symbols:
+                # Update only non-None fields so existing good metrics are never overwritten with NULL
+                update_vals = {
+                    k: vals[k]
+                    for k in ("market_cap_cr", "pe_ratio", "pb_ratio", "div_yield")
+                    if vals.get(k) is not None
+                }
+                if update_vals:
+                    update_vals["updated_at"] = now
+                    await db.execute(
+                        update(MarketSnapshot)
+                        .where(MarketSnapshot.symbol == sym)
+                        .values(**update_vals)
+                    )
+                    snapshots_updated += 1
+            elif inst["asset_type"] == "ETF" and vals.get("aum_cr") is not None:
+                await db.execute(
+                    update(Instrument)
+                    .where(Instrument.symbol == sym)
+                    .values(aum_cr=vals["aum_cr"], updated_at=now)
+                )
+                etf_aum_updated += 1
+
+        await db.commit()
+        mtf_rows = await _recompute_mtf_metrics(db)
+
+    await _invalidate_market_cache()
+    elapsed = round(time.monotonic() - t0, 2)
+    logger.info(
+        "fundamentals.complete",
+        elapsed_s=elapsed,
+        targets=len(targets),
+        snapshots_updated=snapshots_updated,
+        etf_aum_updated=etf_aum_updated,
+        mtf_rows_recomputed=mtf_rows,
+        **tier_stats,
     )
 
 
@@ -1106,7 +1468,7 @@ async def run_mtf(session_factory: async_sessionmaker[AsyncSession], days: int =
     logger.info("mtf.sync_complete", days_synced=len(downloaded))
 
 
-async def _main_async(mode: str, limit: Optional[int], days: int):
+async def _main_async(mode: str, limit: Optional[int], days: int, only_missing: bool):
     engine = create_async_engine(ASYNC_DATABASE_URL, poolclass=NullPool, connect_args=DB_CONNECT_ARGS)
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     try:
@@ -1118,17 +1480,20 @@ async def _main_async(mode: str, limit: Optional[int], days: int):
             await run_eod(session_factory, limit)
         elif mode == "mtf":
             await run_mtf(session_factory, days=days)
+        elif mode == "fundamentals":
+            await run_fundamentals(session_factory, limit=limit, only_missing=only_missing)
     finally:
         await engine.dispose()
 
 
 def main():
     parser = argparse.ArgumentParser(description="MarketPulse India market synchronization CLI")
-    parser.add_argument("--mode", choices=["seed", "intraday", "eod", "mtf"], required=True)
+    parser.add_argument("--mode", choices=["seed", "intraday", "eod", "mtf", "fundamentals"], required=True)
     parser.add_argument("--limit", type=int, default=None, help="Limit number of instruments to process")
     parser.add_argument("--days", type=int, default=7, help="Calendar days lookback for MTF mode")
+    parser.add_argument("--only-missing", action="store_true", help="Only fetch missing market_cap_cr/pe_ratio in fundamentals mode")
     args = parser.parse_args()
-    asyncio.run(_main_async(args.mode, args.limit, args.days))
+    asyncio.run(_main_async(args.mode, args.limit, args.days, args.only_missing))
 
 
 if __name__ == "__main__":

@@ -5,6 +5,16 @@ on:
     # Mon-Fri 13:30 UTC (19:00 IST) after NSE Bhavcopy & MTF CSV publish
     - cron: "30 13 * * 1-5"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Sync job mode to execute"
+        required: true
+        default: "eod-and-mtf"
+        type: choice
+        options:
+          - eod-and-mtf
+          - fundamentals
+          - all
 
 concurrency:
   group: marketpulse-eod-mtf
@@ -33,13 +43,22 @@ jobs:
         run: pip install --no-cache-dir -r requirements.txt
 
       - name: Run EOD Bhavcopy & indicator sync
+        if: ${{ github.event_name == 'schedule' || inputs.mode == 'eod-and-mtf' || inputs.mode == 'all' }}
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           REDIS_URL: ${{ secrets.REDIS_URL }}
         run: python -m app.jobs.sync_market --mode eod
 
       - name: Run NSE MTF daily disclosure sync
+        if: ${{ github.event_name == 'schedule' || inputs.mode == 'eod-and-mtf' || inputs.mode == 'all' }}
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           REDIS_URL: ${{ secrets.REDIS_URL }}
         run: python -m app.jobs.sync_market --mode mtf --days 3
+
+      - name: Run Nifty 500 batch fundamentals sync
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.mode == 'fundamentals' || inputs.mode == 'all') }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+        run: python -m app.jobs.sync_market --mode fundamentals
