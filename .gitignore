@@ -57,3 +57,4 @@ logs/
 *.tar.gz
 stress_test/results_*.csv
 scheduler_fix/
+DEPLOY_FREE.md
